@@ -62,6 +62,46 @@ test('Очередь: повтор dead-задачи', static function (): void 
     TestCase::assertSame(1, $jobs->stats()['pending']);
 });
 
+test('Очередь: неоднозначный CREATE требует --force для ручного повтора', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('b24.entity.sync', ['entity_type' => 'shipment', 'entity_id' => '1'], null, 1);
+    $jobs->reserve();
+    $jobs->fail($id, 'Неоднозначный результат создания shipment в «Ласточке»; требуется ручная проверка');
+
+    try {
+        $jobs->retry($id);
+        TestCase::assertTrue(false, 'Ожидалось исключение');
+    } catch (RuntimeException $e) {
+        TestCase::assertStringContains('--force', $e->getMessage());
+    }
+
+    TestCase::assertSame(1, $jobs->stats()['dead']);
+
+    $jobs->retry($id, true);
+    TestCase::assertSame(1, $jobs->stats()['pending']);
+});
+
+test('Очередь: retryAllFailed пропускает неоднозначные CREATE без force', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $ambiguous = $jobs->push('b24.entity.sync', ['entity_type' => 'shipment', 'entity_id' => '1'], null, 1);
+    $jobs->reserve();
+    $jobs->fail($ambiguous, 'Неоднозначный результат создания shipment');
+
+    $normal = $jobs->push('b24.entity.sync', ['entity_type' => 'shipment', 'entity_id' => '2'], null, 1);
+    $jobs->reserve();
+    $jobs->fail($normal, 'обычная ошибка');
+
+    TestCase::assertSame(1, $jobs->retryAllFailed('dead', false));
+    TestCase::assertSame(1, $jobs->stats()['dead']);
+
+    TestCase::assertSame(1, $jobs->retryAllFailed('dead', true));
+    TestCase::assertSame(0, $jobs->stats()['dead']);
+});
+
 test('События: дубликаты отбрасываются по event_key', static function (): void {
     $db = freshTestDb();
     $events = new EventRepository($db);

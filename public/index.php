@@ -25,7 +25,25 @@ try {
     }
 
     if (in_array($method, ['GET', 'HEAD'], true) && $path === '/health') {
-        $app->healthController()->handle();
+        try {
+            $app->healthController()->liveness();
+        } catch (\Throwable $e) {
+            // Даже при недоступной БД liveness должен ответить, а не 500.
+            $app->logger()->error('Liveness: база данных недоступна', ['error' => $e->getMessage()]);
+            JsonResponse::send(503, ['status' => 'degraded', 'database' => ['ok' => false]]);
+        }
+
+        return;
+    }
+
+    if (in_array($method, ['GET', 'HEAD'], true) && $path === '/health/detailed') {
+        try {
+            $app->healthController()->handle();
+        } catch (\Throwable $e) {
+            $app->logger()->error('Healthcheck: ошибка диагностики', ['error' => $e->getMessage()]);
+            JsonResponse::send(503, ['status' => 'degraded']);
+        }
+
         return;
     }
 
@@ -36,7 +54,8 @@ try {
             'endpoints' => [
                 'POST /webhook/b24' => 'события Битрикс24 (исходящий вебхук)',
                 'POST /webhook/lastochka' => 'события «Ласточки»',
-                'GET /health' => 'состояние очереди и синхронизации',
+                'GET /health' => 'публичный liveness',
+                'GET /health/detailed' => 'диагностика (X-Health-Token)',
             ],
         ]);
         return;

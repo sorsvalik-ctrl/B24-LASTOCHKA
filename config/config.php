@@ -15,6 +15,16 @@ return [
         'debug' => Env::bool('APP_DEBUG', false),
         'timezone' => Env::get('APP_TIMEZONE', 'Europe/Moscow'),
         'health_token' => Env::get('HEALTH_TOKEN', ''),
+        // Токен в query string не рекомендуется: попадает в access-логи.
+        'health_allow_query_token' => Env::bool('HEALTH_ALLOW_QUERY_TOKEN', false),
+    ],
+
+    'storage' => [
+        // full — хранить payload целиком (нужно для payload-mode);
+        // masked — маскировать ПДн; hash — хранить только SHA-256.
+        // masked/hash несовместимы с LASTOCHKA_WEBHOOK_MODE=payload.
+        'event_payload_mode' => Env::get('EVENT_PAYLOAD_MODE', 'full'),
+        'event_retention_days' => Env::int('EVENT_RETENTION_DAYS', 30),
     ],
 
     'db' => [
@@ -25,12 +35,16 @@ return [
 
     'http' => [
         'timeout' => Env::int('HTTP_TIMEOUT', 20),
+        'connect_timeout' => Env::int('HTTP_CONNECT_TIMEOUT', 10),
+        'max_retry_seconds' => Env::int('HTTP_MAX_RETRY_SECONDS', 60),
         'retries' => Env::int('HTTP_RETRIES', 3),
         'max_body_bytes' => Env::int('HTTP_MAX_BODY_BYTES', 1048576),
     ],
 
     'queue' => [
         'lease_seconds' => Env::int('QUEUE_LEASE_SECONDS', 900),
+        // 0 — авто: lease/3, не чаще раза в 5 секунд.
+        'heartbeat_interval_seconds' => Env::int('QUEUE_HEARTBEAT_INTERVAL_SECONDS', 0),
     ],
 
     'logging' => [
@@ -53,6 +67,9 @@ return [
         'member_id' => Env::get('B24_MEMBER_ID', ''),
         // Необязательный allowlist IP (через запятую). Пусто — без ограничений.
         'allowed_ips' => Env::list('B24_ALLOWED_IPS', []),
+        // Защита от replay: ts события обязателен и должен быть в окне.
+        'webhook_tolerance' => Env::int('B24_WEBHOOK_TOLERANCE', 300),
+        'webhook_require_timestamp' => Env::bool('B24_WEBHOOK_REQUIRE_TIMESTAMP', true),
         // Если отправки вынесены в отдельную воронку — укажите её CATEGORY_ID.
         // Пусто — модуль работает со всеми сделками.
         'deal_category_id' => Env::get('B24_DEAL_CATEGORY_ID', ''),
@@ -77,6 +94,9 @@ return [
         ],
         'timeout' => Env::int('LASTOCHKA_TIMEOUT', 20),
         'retries' => Env::int('LASTOCHKA_RETRIES', 3),
+        // Подтверждена ли поставщиком поддержка Idempotency-Key для POST.
+        // По умолчанию false: неоднозначный CREATE не повторяем автоматически.
+        'idempotency_supported' => Env::bool('LASTOCHKA_IDEMPOTENCY_SUPPORTED', false),
 
         'auth' => [
             // bearer | api_key | basic | none
@@ -103,6 +123,8 @@ return [
         'webhook_signature_header' => Env::get('LASTOCHKA_WEBHOOK_SIGNATURE_HEADER', 'X-Lastochka-Signature'),
         'webhook_timestamp_header' => Env::get('LASTOCHKA_WEBHOOK_TIMESTAMP_HEADER', 'X-Lastochka-Timestamp'),
         'webhook_tolerance' => Env::int('LASTOCHKA_WEBHOOK_TOLERANCE', 300),
+        // Включать после подтверждения, что поставщик всегда шлёт event_id.
+        'webhook_require_event_id' => Env::bool('LASTOCHKA_WEBHOOK_REQUIRE_EVENT_ID', false),
 
         // Пути REST-ресурсов. Меняются под спецификацию «Ласточки».
         'paths' => [
@@ -186,10 +208,18 @@ return [
             'payment' => 'lastochka',
         ],
 
+        // Оставлено для обратной совместимости. B24-pull использует
+        // составной курсор (DATE_MODIFY, ID), перекрытие не требуется.
         'pull_overlap_seconds' => Env::int('SYNC_PULL_OVERLAP_SECONDS', 120),
         'initial_lookback_days' => Env::int('SYNC_INITIAL_LOOKBACK_DAYS', 7),
         'batch_size' => Env::int('SYNC_BATCH_SIZE', 50),
         'retention_days' => Env::int('SYNC_RETENTION_DAYS', 14),
         'default_currency' => Env::get('SYNC_DEFAULT_CURRENCY', 'RUB'),
+        // Сериализация синхронизации одной сущности.
+        'lock_ttl_seconds' => Env::int('SYNC_LOCK_TTL_SECONDS', 600),
+        // Неоднозначный CREATE по умолчанию уходит в DLQ, не повторяется.
+        'retry_ambiguous_create' => Env::bool('SYNC_RETRY_AMBIGUOUS_CREATE', false),
+        // Допустимое расхождение часов при newest_wins (секунды).
+        'conflict_clock_skew_seconds' => Env::int('SYNC_CONFLICT_CLOCK_SKEW_SECONDS', 2),
     ],
 ];

@@ -12,8 +12,11 @@ final class Database
     private PDO $pdo;
     private string $driver;
 
-    public function __construct(string $dsn, ?string $username = null, ?string $password = null)
-    {
+    public function __construct(
+        private readonly string $dsn,
+        private readonly ?string $username = null,
+        private readonly ?string $password = null
+    ) {
         $this->pdo = new PDO($dsn, $username, $password, [
             PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
@@ -38,6 +41,20 @@ final class Database
     public function driver(): string
     {
         return $this->driver;
+    }
+
+    public function dsn(): string
+    {
+        return $this->dsn;
+    }
+
+    /**
+     * Новое подключение к той же БД. Нужно после pcntl_fork: дочерний
+     * процесс не должен использовать PDO-соединение родителя.
+     */
+    public function reconnect(): self
+    {
+        return new self($this->dsn, $this->username, $this->password);
     }
 
     /**

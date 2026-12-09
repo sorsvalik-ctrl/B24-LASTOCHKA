@@ -13,6 +13,14 @@ use Firmova\LastochkaB24\Storage\Repository\SyncLogRepository;
 use Firmova\LastochkaB24\Support\Config;
 use Firmova\LastochkaB24\Support\Logger;
 
+/**
+ * Публичный liveness и защищённая диагностика.
+ *
+ * /health           — только «жив ли процесс и БД», без деталей.
+ * /health/detailed  — очереди, курсоры, карты ID; только с HEALTH_TOKEN.
+ *
+ * Пустой HEALTH_TOKEN означает запрет диагностики, а не разрешение.
+ */
 final class HealthController
 {
     public function __construct(
@@ -35,18 +43,38 @@ final class HealthController
             return;
         }
 
-        $dbOk = true;
-        $dbError = null;
+        $data = $this->detailedData();
+        JsonResponse::send($data['database']['ok'] ? 200 : 503, $data);
+    }
 
-        try {
-            $this->db->fetch('SELECT 1 AS ok');
-        } catch (\Throwable $e) {
-            $dbOk = false;
-            $dbError = $e->getMessage();
-            $this->logger->error('Healthcheck: база данных недоступна', ['error' => $e->getMessage()]);
-        }
+    public function liveness(): void
+    {
+        $data = $this->livenessData();
+        JsonResponse::send($data['status'] === 'ok' ? 200 : 503, $data);
+    }
 
-        $data = [
+    /**
+     * @return array<string, mixed>
+     */
+    public function livenessData(): array
+    {
+        $dbOk = $this->databaseOk();
+
+        return [
+            'status' => $dbOk ? 'ok' : 'degraded',
+            'time' => gmdate('Y-m-d\TH:i:s\Z'),
+            'database' => ['ok' => $dbOk],
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function detailedData(): array
+    {
+        $dbOk = $this->databaseOk();
+
+        return [
             'status' => $dbOk ? 'ok' : 'degraded',
             'time' => gmdate('Y-m-d\TH:i:s\Z'),
             'app' => [
@@ -56,28 +84,50 @@ final class HealthController
             'database' => [
                 'ok' => $dbOk,
                 'driver' => $this->db->driver(),
-                'error' => $dbError,
+                'error' => $dbOk ? null : 'database_unavailable',
             ],
-            'queue' => $this->jobs->stats(),
-            'events' => $this->events->stats(),
+            'queue' => $this->jobs->statsDetailed(),
+            'events' => $this->events->stats() + [
+                'without_jobs' => $this->events->countWithoutJobs(),
+            ],
             'maps' => $this->maps->stats(),
             'cursors' => $this->cursors->all(),
             'last_sync' => $this->syncLog->recent(5),
         ];
-
-        JsonResponse::send($dbOk ? 200 : 503, $data);
     }
 
-    private function authorized(): bool
+    public function authorized(): bool
     {
         $token = (string) $this->config->get('app.health_token', '');
 
+        // Пустой токен — диагностика запрещена.
         if ($token === '') {
-            return true;
+            return false;
         }
 
-        $provided = (string) ($_GET['token'] ?? $_SERVER['HTTP_X_HEALTH_TOKEN'] ?? '');
+        $provided = (string) ($_SERVER['HTTP_X_HEALTH_TOKEN'] ?? '');
+
+        // Токен в query string намеренно не поддерживается: он попадает
+        // в access-логи и историю прокси.
+        if ($provided === '' && (bool) $this->config->get('app.health_allow_query_token', false)) {
+            $provided = (string) ($_GET['token'] ?? '');
+        }
 
         return $provided !== '' && hash_equals($token, $provided);
+    }
+
+    private function databaseOk(): bool
+    {
+        try {
+            $this->db->fetch('SELECT 1 AS ok');
+
+            return true;
+        } catch (\Throwable $e) {
+            $this->logger->error('Healthcheck: база данных недоступна', [
+                'error' => $e->getMessage(),
+            ]);
+
+            return false;
+        }
     }
 }

@@ -136,6 +136,14 @@ final class HttpApiClient implements ClientInterface
             'query' => array_filter($query, static fn ($value): bool => $value !== null && $value !== ''),
             'timeout' => (int) ($this->options['timeout'] ?? 20),
             'retries' => (int) ($this->options['retries'] ?? 3),
+            // GET — безопасно; PATCH/DELETE идемпотентны; POST — только если
+            // поставщик подтвердил поддержку Idempotency-Key.
+            'retry_mode' => match ($method) {
+                'GET', 'HEAD' => 'safe',
+                'PATCH', 'DELETE' => 'idempotent',
+                default => 'auto',
+            },
+            'idempotency_supported' => (bool) ($this->options['idempotency_supported'] ?? false),
         ];
 
         if ($body !== null) {
@@ -189,14 +197,16 @@ final class HttpApiClient implements ClientInterface
                 'method' => $method,
                 'url' => $url,
                 'status' => $e->status,
-                'body' => $e->body,
+                'body' => mb_substr(\Firmova\LastochkaB24\Support\PiiMasker::maskString($e->body), 0, 500),
+                'ambiguous' => $e->isAmbiguous(),
             ]);
 
             throw new ApiException(
                 "«Ласточка»: HTTP {$e->status} {$method} {$url}",
                 $e->status,
                 $code,
-                $e->body
+                $e->body,
+                $e->isAmbiguous()
             );
         }
 

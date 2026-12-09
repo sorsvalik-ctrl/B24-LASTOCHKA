@@ -23,7 +23,9 @@ final class LastochkaWebhookController
         private readonly Logger $logger,
         private readonly bool $payloadMode = true,
         private readonly int $maxBodyBytes = 1048576,
-        private readonly array $allowedIps = []
+        private readonly array $allowedIps = [],
+        private readonly array $allowedContentTypes = ['application/json'],
+        private readonly bool $requireEventId = false
     ) {
     }
 
@@ -34,6 +36,13 @@ final class LastochkaWebhookController
                 'ip' => (string) ($_SERVER['REMOTE_ADDR'] ?? ''),
             ]);
             JsonResponse::send(403, ['status' => 'forbidden', 'reason' => 'ip_not_allowed']);
+
+            return;
+        }
+
+        if (!$this->isContentTypeAllowed()) {
+            $this->logger->warning('Отклонён вебхук «Ласточки»: недопустимый Content-Type');
+            JsonResponse::send(415, ['status' => 'unsupported_media_type']);
 
             return;
         }
@@ -78,27 +87,18 @@ final class LastochkaWebhookController
             return;
         }
 
-        $eventKey = $this->eventKey($event, $payload);
-
-        $eventId = $this->events->store(
-            'lastochka',
-            $eventKey,
-            $event['event'],
-            $event['entity_type'],
-            $event['entity_id'],
-            $payload
-        );
-
-        if ($eventId === null) {
-            JsonResponse::send(200, ['status' => 'duplicate']);
+        if ($this->requireEventId && ($event['event_id'] === null || $event['event_id'] === '')) {
+            JsonResponse::send(400, ['status' => 'bad_request', 'reason' => 'event_id_required']);
 
             return;
         }
 
+        $eventKey = $this->eventKey($event, $payload);
+
         $entityPayload = $this->payloadMode ? $this->extractEntityPayload($payload) : null;
 
         if ($entityPayload !== null) {
-            $enqueued = $this->engine->enqueueLastochkaPayload([
+            $job = $this->engine->planLastochkaPayload([
                 'entity_type' => $event['entity_type'],
                 'entity_id' => $event['entity_id'],
                 'action' => $event['action'],
@@ -106,7 +106,7 @@ final class LastochkaWebhookController
                 'payload' => $entityPayload,
             ]);
         } else {
-            $enqueued = $this->engine->enqueueLastochkaEvent([
+            $job = $this->engine->planLastochkaEvent([
                 'entity_type' => $event['entity_type'],
                 'entity_id' => $event['entity_id'],
                 'action' => $event['action'],
@@ -114,19 +114,36 @@ final class LastochkaWebhookController
             ]);
         }
 
-        if ($enqueued) {
-            $this->events->markProcessed($eventId);
-        } else {
-            $this->events->markSkipped($eventId, 'direction_off');
-        }
+        $accepted = $this->events->accept(
+            'lastochka',
+            $eventKey,
+            $event['event'],
+            $event['entity_type'],
+            $event['entity_id'],
+            $payload,
+            $job
+        );
 
         JsonResponse::send(200, [
-            'status' => $enqueued ? 'accepted' : 'ignored',
+            'status' => $accepted['status'],
             'entity_type' => $event['entity_type'],
             'entity_id' => $event['entity_id'],
             'action' => $event['action'],
             'mode' => $entityPayload !== null ? 'payload' : 'id',
         ]);
+    }
+
+    public function isContentTypeAllowed(): bool
+    {
+        $contentType = strtolower(trim((string) ($_SERVER['CONTENT_TYPE'] ?? $_SERVER['HTTP_CONTENT_TYPE'] ?? '')));
+
+        if ($contentType === '') {
+            return true;
+        }
+
+        $base = trim(explode(';', $contentType, 2)[0]);
+
+        return in_array($base, $this->allowedContentTypes, true);
     }
 
     private function isIpAllowed(): bool
@@ -169,8 +186,29 @@ final class LastochkaWebhookController
 
         return 'lastochka:payload:' . hash(
             'sha256',
-            json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: ''
+            json_encode($this->canonicalize($payload), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: ''
         );
+    }
+
+    /**
+     * @param mixed $value
+     * @return mixed
+     */
+    private function canonicalize(mixed $value): mixed
+    {
+        if (!is_array($value)) {
+            return $value;
+        }
+
+        if (!array_is_list($value)) {
+            ksort($value);
+        }
+
+        foreach ($value as $key => $item) {
+            $value[$key] = $this->canonicalize($item);
+        }
+
+        return $value;
     }
 
     /**

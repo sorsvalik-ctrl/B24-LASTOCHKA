@@ -84,7 +84,9 @@ final class EntityGateway implements GatewayInterface
         $id = $response['result'] ?? null;
 
         if ($id === null) {
-            throw new RestException("Битрикс24 не вернул ID при создании {$entityType}", 'EMPTY_RESULT');
+            // Ответ без ID может означать, что сущность создана, но ответ
+            // повреждён. Считаем результат неоднозначным.
+            throw new RestException("Битрикс24 не вернул ID при создании {$entityType}", 'EMPTY_RESULT', '', 0, true);
         }
 
         return (string) $id;
@@ -102,8 +104,13 @@ final class EntityGateway implements GatewayInterface
         $this->rest->call($methods['delete'], ['ID' => $id]);
     }
 
-    public function listChanged(string $entityType, string $since, array $select = [], int $limit = 50): array
-    {
+    public function listChanged(
+        string $entityType,
+        string $since,
+        array $select = [],
+        int $limit = 50,
+        ?string $afterId = null
+    ): array {
         $methods = $this->methods($entityType);
 
         if ($select === []) {
@@ -120,7 +127,9 @@ final class EntityGateway implements GatewayInterface
 
         $all = [];
         $start = 0;
-        $filter = ['>DATE_MODIFY' => $since];
+        // >= вместо >: записи с DATE_MODIFY == since нужно дочитать по ID,
+        // иначе страница с одинаковыми метками может потеряться.
+        $filter = ['>=DATE_MODIFY' => $since];
 
         if ($this->isShipment($entityType) && $this->dealCategoryId !== null) {
             $filter['CATEGORY_ID'] = $this->dealCategoryId;
@@ -130,7 +139,8 @@ final class EntityGateway implements GatewayInterface
             $response = $this->rest->call($methods['list'], [
                 'filter' => $filter,
                 'select' => array_values(array_unique($select)),
-                'order' => ['DATE_MODIFY' => 'ASC'],
+                // Стабильный порядок: дата, затем ID.
+                'order' => ['DATE_MODIFY' => 'ASC', 'ID' => 'ASC'],
                 'start' => $start,
             ]);
 
@@ -141,14 +151,37 @@ final class EntityGateway implements GatewayInterface
             }
 
             foreach ($items as $item) {
-                if (is_array($item)) {
-                    $all[] = $item;
+                if (!is_array($item)) {
+                    continue;
+                }
+
+                $date = isset($item['DATE_MODIFY']) ? (string) $item['DATE_MODIFY'] : '';
+                $id = isset($item['ID']) ? (string) $item['ID'] : '';
+
+                // Пропускаем уже обработанную границу (date, id).
+                if ($afterId !== null && $date !== '' && $id !== '') {
+                    $cmp = \Firmova\LastochkaB24\Support\CompositeCursor::compare(
+                        $date,
+                        $id,
+                        $since,
+                        $afterId
+                    );
+
+                    if ($cmp <= 0) {
+                        continue;
+                    }
+                }
+
+                $all[] = $item;
+
+                if (count($all) >= $limit) {
+                    break;
                 }
             }
 
             $next = $response['next'] ?? null;
 
-            if ($next === null) {
+            if ($next === null || (int) $next <= $start) {
                 break;
             }
 

@@ -90,7 +90,12 @@ php -S 127.0.0.1:8099 tools/mock-lastochka.php
 | `php bin/console.php queue:work --once` | обработать очередь один раз |
 | `php bin/console.php queue:work` | обрабатывать очередь постоянно |
 | `php bin/console.php queue:list --status=dead` | посмотреть проблемные задачи |
-| `php bin/console.php queue:retry --all` | повторить dead-задачи |
+| `php bin/console.php queue:retry --all` | повторить dead-задачи (CREATE проходит reconciliation; неоднозначные — только с `--force`) |
+| `php bin/console.php queue:recover-events` | восстановить события без задач |
+| `php bin/console.php monitor` | метрики очереди, DLQ, событий без задач |
+| `php bin/console.php events:cleanup --days=30` | удалить только обработанные события |
+| `php bin/console.php conflicts:list` | журнал конфликтов полей |
+| `php bin/console.php reconcile` | диагностика расхождений ID |
 | `php bin/console.php sync:pull all` | догрузить изменения из обеих систем |
 | `php bin/console.php sync:entity b24 shipment 201` | синхронизировать одну сущность |
 | `php bin/console.php map:list` | соответствие ID |

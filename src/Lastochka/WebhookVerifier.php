@@ -32,6 +32,14 @@ final class WebhookVerifier
         $signature = $normalized[strtolower($this->signatureHeader)] ?? '';
         $timestamp = $normalized[strtolower($this->timestampHeader)] ?? '';
 
+        if ($signature === '') {
+            throw new WebhookVerificationException('Отсутствует подпись события «Ласточки»');
+        }
+
+        if ($timestamp === '') {
+            throw new WebhookVerificationException('Отсутствует timestamp события «Ласточки»');
+        }
+
         $valid = $this->secret !== ''
             && Signature::verify($this->secret, $timestamp, $body, $signature, $this->toleranceSeconds);
 

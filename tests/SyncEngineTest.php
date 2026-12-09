@@ -19,7 +19,13 @@ use Firmova\LastochkaB24\Tests\Support\FakeB24Gateway;
 /**
  * @return array{0: SyncEngine, 1: FakeB24Gateway, 2: MockApiClient, 3: \Firmova\LastochkaB24\Storage\Database}
  */
-function makeSyncEngine(string $shipmentDirection = 'both', string $shipmentCreateFrom = 'both'): array
+function makeSyncEngine(
+    string $shipmentDirection = 'both',
+    string $shipmentCreateFrom = 'both',
+    ?\Firmova\LastochkaB24\Lastochka\ClientInterface $lastochkaClient = null,
+    ?\Firmova\LastochkaB24\Storage\Repository\LockRepository $locks = null,
+    ?\Firmova\LastochkaB24\Storage\Repository\ConflictLogRepository $conflictLog = null
+): array
 {
     $db = freshTestDb();
 
@@ -67,7 +73,7 @@ function makeSyncEngine(string $shipmentDirection = 'both', string $shipmentCrea
     ]);
 
     $b24 = new FakeB24Gateway();
-    $lastochka = new MockApiClient();
+    $lastochka = $lastochkaClient ?? new MockApiClient();
 
     /** @var array<string, mixed> $mapping */
     $mapping = require APP_ROOT . '/config/mapping.php';
@@ -84,7 +90,9 @@ function makeSyncEngine(string $shipmentDirection = 'both', string $shipmentCrea
         new SyncLogRepository($db),
         new ConflictResolver($config->section('sync.conflict')),
         new Logger('test', null, 'error'),
-        new IdempotencyRepository($db)
+        new IdempotencyRepository($db),
+        $locks,
+        $conflictLog
     );
 
     return [$engine, $b24, $lastochka, $db];

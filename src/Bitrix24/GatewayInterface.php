@@ -27,7 +27,13 @@ interface GatewayInterface
      * @param list<string> $select
      * @return list<array<string, mixed>>
      */
-    public function listChanged(string $entityType, string $since, array $select = [], int $limit = 50): array;
+    public function listChanged(
+        string $entityType,
+        string $since,
+        array $select = [],
+        int $limit = 50,
+        ?string $afterId = null
+    ): array;
 
     /**
      * Поиск по точному совпадению полей (для первичного сопоставления).

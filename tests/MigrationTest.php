@@ -1,0 +1,71 @@
+<?php
+
+declare(strict_types=1);
+
+use Firmova\LastochkaB24\Storage\Database;
+use Firmova\LastochkaB24\Storage\Migrator;
+
+test('Миграции: обновление существующей SQLite-базы до 005', static function (): void {
+    $path = sys_get_temp_dir() . '/lastochka-migrate-' . bin2hex(random_bytes(6)) . '.sqlite';
+    $dir = sys_get_temp_dir() . '/lastochka-migrations-' . bin2hex(random_bytes(6));
+    mkdir($dir, 0775, true);
+
+    $source = APP_ROOT . '/migrations/sqlite';
+    $files = glob($source . '/*.sql') ?: [];
+    sort($files);
+
+    foreach ($files as $file) {
+        if (str_contains(basename($file), '005_')) {
+            continue;
+        }
+
+        copy($file, $dir . '/' . basename($file));
+    }
+
+    $db = new Database('sqlite:' . $path);
+    $migrator = new Migrator($db);
+
+    $first = $migrator->migrate($dir);
+    TestCase::assertCount(4, $first);
+
+    // Добавляем новую миграцию и применяем поверх существующей базы.
+    copy($source . '/005_inbox_outbox_and_fencing.sql', $dir . '/005_inbox_outbox_and_fencing.sql');
+    $second = $migrator->migrate($dir);
+    TestCase::assertSame(['005_inbox_outbox_and_fencing'], $second);
+
+    $jobColumns = array_column($db->fetchAll('PRAGMA table_info(jobs)'), 'name');
+    TestCase::assertTrue(in_array('event_id', $jobColumns, true));
+    TestCase::assertTrue(in_array('dedupe_key', $jobColumns, true));
+    TestCase::assertTrue(in_array('lease_token', $jobColumns, true));
+
+    $eventColumns = array_column($db->fetchAll('PRAGMA table_info(events)'), 'name');
+    TestCase::assertTrue(in_array('queued_at', $eventColumns, true));
+
+    $tables = array_column(
+        $db->fetchAll("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"),
+        'name'
+    );
+    TestCase::assertTrue(in_array('sync_locks', $tables, true));
+    TestCase::assertTrue(in_array('conflict_log', $tables, true));
+
+    // Повторный запуск ничего не применяет.
+    TestCase::assertSame([], $migrator->migrate($dir));
+
+    @unlink($path);
+    @unlink($path . '-wal');
+    @unlink($path . '-shm');
+
+    foreach (glob($dir . '/*') ?: [] as $file) {
+        @unlink($file);
+    }
+    @rmdir($dir);
+});
+
+test('Миграции: для MySQL есть парная миграция 005', static function (): void {
+    $sql = (string) file_get_contents(APP_ROOT . '/migrations/mysql/005_inbox_outbox_and_fencing.sql');
+
+    TestCase::assertStringContains('dedupe_key', $sql);
+    TestCase::assertStringContains('lease_token', $sql);
+    TestCase::assertStringContains('sync_locks', $sql);
+    TestCase::assertStringContains('conflict_log', $sql);
+});

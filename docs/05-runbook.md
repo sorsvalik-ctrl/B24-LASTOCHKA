@@ -191,7 +191,15 @@ WantedBy=multi-user.target
 ### 3.1. Healthcheck
 
 ```bash
-curl -s "https://integration.example.ru/health?token=$HEALTH_TOKEN" | jq
+# Публичный liveness: без деталей.
+curl -s "https://integration.example.ru/health" | jq
+
+# Подробная диагностика: только с заголовком, не в query string.
+curl -s -H "X-Health-Token: $HEALTH_TOKEN" \
+  "https://integration.example.ru/health/detailed" | jq
+
+# Метрики без раскрытия наружу.
+php bin/console.php monitor
 ```
 
 Проверяйте:
@@ -199,8 +207,9 @@ curl -s "https://integration.example.ru/health?token=$HEALTH_TOKEN" | jq
 - `status = ok`;
 - `database.ok = true`;
 - `queue.pending` не растёт бесконечно;
-- `queue.dead` не увеличивается;
-- `last_sync` обновляется.
+- `queue.dead`/`dlq` не увеличивается;
+- `events.without_jobs = 0`;
+- `last_sync`/`last_successful_sync` обновляются.
 
 Рекомендуемый алерт:
 
@@ -352,11 +361,15 @@ php bin/console.php status
 - [ ] HTTPS с валидным сертификатом.
 - [ ] `.env` с правами `600`, не в git.
 - [ ] `public/` — единственный веб-корень.
-- [ ] `HEALTH_TOKEN` задан.
+- [ ] `HEALTH_TOKEN` задан; `/health` публичный, `/health/detailed` — только с токеном.
 - [ ] `B24_OUTGOING_TOKEN` и `LASTOCHKA_WEBHOOK_SECRET` заданы.
-- [ ] IP allowlist для вебхуков (по возможности).
-- [ ] Регулярная ротация токенов.
-- [ ] Логи не содержат секретов (проверено).
-- [ ] Бэкапы БД и `.env` (в защищённом месте).
+- [ ] `B24_WEBHOOK_REQUIRE_TIMESTAMP=true` (защита от replay).
+- [ ] IP allowlist для вебхуков (по возможности). Он не заменяет подпись/токен.
+- [ ] Регулярная ротация токенов (`*_PREVIOUS` на время перехода).
+- [ ] Логи не содержат секретов и ПДн (проверено тестами).
+- [ ] `EVENT_PAYLOAD_MODE` выбран осознанно; `EVENT_RETENTION_DAYS` задан.
+- [ ] Бэкапы БД и `.env` (в защищённом месте, доступ ограничен).
 - [ ] Ограничение прав сервисного пользователя B24.
-- [ ] Мониторинг `dead`-задач и healthcheck.
+- [ ] Мониторинг `dead`/DLQ, `events.without_jobs`, `queue.oldest_pending_age_seconds`.
+- [ ] `php bin/console.php events:cleanup --days=30` в cron.
+- [ ] `php bin/console.php queue:recover-events` в cron (страховка от потери задач).

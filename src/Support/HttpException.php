@@ -14,9 +14,15 @@ class HttpException extends \RuntimeException
         public readonly int $status = 0,
         public readonly string $body = '',
         public readonly array $headers = [],
-        ?\Throwable $previous = null
+        ?\Throwable $previous = null,
+        public readonly bool $ambiguous = false
     ) {
         parent::__construct($message, $status, $previous);
+    }
+
+    public function isAmbiguous(): bool
+    {
+        return $this->ambiguous;
     }
 
     public function isClientError(): bool

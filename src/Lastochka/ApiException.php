@@ -10,9 +10,15 @@ final class ApiException extends \RuntimeException
         string $message,
         public readonly int $status = 0,
         public readonly string $errorCode = '',
-        public readonly string $body = ''
+        public readonly string $body = '',
+        public readonly bool $ambiguous = false
     ) {
         parent::__construct($message, $status);
+    }
+
+    public function isAmbiguous(): bool
+    {
+        return $this->ambiguous;
     }
 
     public function isNotFound(): bool

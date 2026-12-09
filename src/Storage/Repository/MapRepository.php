@@ -72,6 +72,7 @@ final class MapRepository
                 'b24_hash' => $b24Hash,
                 'lastochka_hash' => $lastochkaHash,
                 'last_direction' => $direction,
+                'last_source' => $direction,
                 'lastochka_version' => $lastochkaVersion,
                 'last_synced_at' => $now,
                 'created_at' => $now,
@@ -102,6 +103,7 @@ final class MapRepository
 
         if ($direction !== null) {
             $fields['last_direction'] = $direction;
+            $fields['last_source'] = $direction;
         }
 
         if ($lastochkaVersion !== null) {

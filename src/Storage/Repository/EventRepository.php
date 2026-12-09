@@ -6,15 +6,24 @@ namespace Firmova\LastochkaB24\Storage\Repository;
 
 use Firmova\LastochkaB24\Storage\Database;
 use Firmova\LastochkaB24\Support\Clock;
+use Firmova\LastochkaB24\Support\PiiMasker;
 
 final class EventRepository
 {
-    public function __construct(private readonly Database $db)
-    {
+    private readonly JobRepository $jobs;
+
+    public function __construct(
+        private readonly Database $db,
+        ?JobRepository $jobs = null,
+        private readonly string $payloadMode = 'full'
+    ) {
+        $this->jobs = $jobs ?? new JobRepository($db);
     }
 
     /**
      * Сохраняет событие. Возвращает ID, если оно новое; null — если дубликат.
+     * Метод оставлен для обратной совместимости. Для вебхуков используйте
+     * accept(), который атомарно создаёт событие и задачу.
      *
      * @param array<string, mixed> $payload
      */
@@ -41,7 +50,7 @@ final class EventRepository
             'event_type' => $eventType,
             'entity_type' => $entityType,
             'entity_id' => $entityId,
-            'payload' => json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            'payload' => $this->encodePayload($payload),
             'status' => 'new',
             'received_at' => Clock::now(),
         ]);
@@ -53,10 +62,242 @@ final class EventRepository
         return (int) $this->db->pdo()->lastInsertId();
     }
 
+    /**
+     * Транзакционный inbox/outbox: событие и задача создаются атомарно.
+     * Повторная доставка возвращает duplicate, а если задача потерялась —
+     * восстанавливает её (recovered), не создавая вторую.
+     *
+     * @param array<string, mixed> $payload
+     * @param array{type: string, payload: array<string, mixed>, max_attempts?: int, queue?: string}|null $job
+     * @return array{event_id: int|null, status: 'accepted'|'recovered'|'duplicate'|'ignored', job_id: int|null}
+     */
+    public function accept(
+        string $source,
+        string $eventKey,
+        string $eventType,
+        ?string $entityType,
+        ?string $entityId,
+        array $payload,
+        ?array $job = null
+    ): array {
+        return $this->db->transaction(function () use (
+            $source,
+            $eventKey,
+            $eventType,
+            $entityType,
+            $entityId,
+            $payload,
+            $job
+        ): array {
+            $now = Clock::now();
+            $sql = $this->db->insertIgnorePrefix() . ' INTO events
+                (source, event_key, event_type, entity_type, entity_id, payload, status, received_at)
+                VALUES
+                (:source, :event_key, :event_type, :entity_type, :entity_id, :payload, :status, :received_at)';
+
+            if ($this->db->driver() !== 'mysql') {
+                $sql .= ' ON CONFLICT(event_key) DO NOTHING';
+            }
+
+            $statement = $this->db->execute($sql, [
+                'source' => $source,
+                'event_key' => $eventKey,
+                'event_type' => $eventType,
+                'entity_type' => $entityType,
+                'entity_id' => $entityId,
+                'payload' => $this->encodePayload($payload),
+                'status' => 'new',
+                'received_at' => $now,
+            ]);
+
+            if ($statement->rowCount() > 0) {
+                $eventId = (int) $this->db->pdo()->lastInsertId();
+
+                if ($job === null) {
+                    $this->markSkipped($eventId, 'direction_off');
+
+                    return ['event_id' => $eventId, 'status' => 'ignored', 'job_id' => null];
+                }
+
+                $jobId = $this->createJob($eventId, $eventKey, $job, $now);
+
+                if ($jobId === null) {
+                    // Уникальный индекс уже содержит задачу (например, после
+                    // ручного удаления события). Не оставляем событие без
+                    // задачи: связываем его с существующей.
+                    $existingJob = $this->db->fetch(
+                        'SELECT id, status FROM jobs WHERE dedupe_key = :dedupe_key LIMIT 1',
+                        ['dedupe_key' => $this->dedupeKey($eventKey)]
+                    );
+
+                    if ($existingJob === null) {
+                        throw new \RuntimeException('Не удалось создать задачу для события');
+                    }
+
+                    if ((string) $existingJob['status'] === 'done') {
+                        $this->markProcessed($eventId);
+                    } else {
+                        $this->db->execute(
+                            'UPDATE events SET status = :status, queued_at = :queued_at WHERE id = :id',
+                            ['status' => 'queued', 'queued_at' => $now, 'id' => $eventId]
+                        );
+                    }
+
+                    return ['event_id' => $eventId, 'status' => 'duplicate', 'job_id' => (int) $existingJob['id']];
+                }
+
+                $this->db->execute(
+                    'UPDATE events SET status = :status, queued_at = :queued_at WHERE id = :id',
+                    ['status' => 'queued', 'queued_at' => $now, 'id' => $eventId]
+                );
+
+                return ['event_id' => $eventId, 'status' => 'accepted', 'job_id' => $jobId];
+            }
+
+            $select = 'SELECT * FROM events WHERE event_key = :event_key';
+
+            if ($this->db->driver() === 'mysql') {
+                // В REPEATABLE READ обычный SELECT может не увидеть строку,
+                // вставленную параллельной транзакцией. FOR UPDATE читает
+                // актуальную зафиксированную версию.
+                $select .= ' FOR UPDATE';
+            }
+
+            $existing = $this->db->fetch($select, ['event_key' => $eventKey]);
+
+            if ($existing === null) {
+                // Крайне редкий случай: строка исчезла между INSERT и SELECT.
+                throw new \RuntimeException('Не удалось прочитать существующее событие по event_key');
+            }
+
+            $eventId = (int) $existing['id'];
+
+            if ($job === null) {
+                if (in_array((string) $existing['status'], ['new', 'queued'], true)) {
+                    $this->markSkipped($eventId, 'direction_off');
+                }
+
+                return ['event_id' => $eventId, 'status' => 'duplicate', 'job_id' => null];
+            }
+
+            if (!in_array((string) $existing['status'], ['new', 'queued'], true)) {
+                return ['event_id' => $eventId, 'status' => 'duplicate', 'job_id' => null];
+            }
+
+            $existingJob = $this->db->fetch(
+                'SELECT id, status FROM jobs WHERE dedupe_key = :dedupe_key OR event_id = :event_id LIMIT 1',
+                ['dedupe_key' => $this->dedupeKey($eventKey), 'event_id' => $eventId]
+            );
+
+            if ($existingJob !== null) {
+                // Согласованность статусов: задача уже завершилась, а событие
+                // осталось queued из-за сбоя после complete.
+                if ((string) $existing['status'] === 'queued') {
+                    if ((string) $existingJob['status'] === 'done') {
+                        $this->markProcessed($eventId);
+                    } elseif ((string) $existingJob['status'] === 'dead') {
+                        $this->markFailed($eventId, 'job is dead');
+                    }
+                }
+
+                return ['event_id' => $eventId, 'status' => 'duplicate', 'job_id' => (int) $existingJob['id']];
+            }
+
+            // Задача потерялась (например, сбой после старой неатомарной
+            // записи). Восстанавливаем ровно одну задачу.
+            $jobId = $this->createJob($eventId, $eventKey, $job, $now);
+
+            if ($jobId === null) {
+                return ['event_id' => $eventId, 'status' => 'duplicate', 'job_id' => null];
+            }
+
+            $this->db->execute(
+                'UPDATE events SET status = :status, queued_at = COALESCE(queued_at, :queued_at) WHERE id = :id',
+                ['status' => 'queued', 'queued_at' => $now, 'id' => $eventId]
+            );
+
+            return ['event_id' => $eventId, 'status' => 'recovered', 'job_id' => $jobId];
+        });
+    }
+
+    /**
+     * @param array{type: string, payload: array<string, mixed>, max_attempts?: int, queue?: string} $job
+     */
+    private function createJob(int $eventId, string $eventKey, array $job, string $now): ?int
+    {
+        $payload = $job['payload'];
+        $payload['event_id'] = $eventId;
+
+        return $this->jobs->pushUnique(
+            $job['type'],
+            $payload,
+            $this->dedupeKey($eventKey),
+            $now,
+            $job['max_attempts'] ?? 8,
+            $job['queue'] ?? 'default',
+            $eventId
+        );
+    }
+
+    private function dedupeKey(string $eventKey): string
+    {
+        return 'event:' . $eventKey;
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     */
+    private function encodePayload(array $payload): string
+    {
+        // Секреты не должны попадать в БД даже в «полном» режиме.
+        $payload = $this->stripSecrets($payload);
+
+        if ($this->payloadMode === 'masked') {
+            $payload = PiiMasker::mask($payload);
+        } elseif ($this->payloadMode === 'hash') {
+            $payload = ['_sha256' => hash('sha256', json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '')];
+        }
+
+        return json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}';
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     * @return array<string, mixed>
+     */
+    private function stripSecrets(array $data): array
+    {
+        $secretKeys = [
+            'application_token', 'access_token', 'refresh_token', 'password', 'passwd',
+            'secret', 'authorization', 'api_key', 'apikey', 'private_key', 'client_secret',
+        ];
+
+        foreach ($data as $key => $value) {
+            if (in_array(strtolower((string) $key), $secretKeys, true)) {
+                unset($data[$key]);
+                continue;
+            }
+
+            if (is_array($value)) {
+                $data[$key] = $this->stripSecrets($value);
+            }
+        }
+
+        return $data;
+    }
+
+    public function markQueued(int $id): void
+    {
+        $this->db->execute(
+            'UPDATE events SET status = :status, queued_at = COALESCE(queued_at, :queued_at) WHERE id = :id',
+            ['status' => 'queued', 'queued_at' => Clock::now(), 'id' => $id]
+        );
+    }
+
     public function markProcessed(int $id): void
     {
         $this->db->execute(
-            'UPDATE events SET status = :status, processed_at = :processed_at WHERE id = :id',
+            'UPDATE events SET status = :status, processed_at = :processed_at, error = NULL WHERE id = :id',
             ['status' => 'processed', 'processed_at' => Clock::now(), 'id' => $id]
         );
     }
@@ -86,6 +327,59 @@ final class EventRepository
     }
 
     /**
+     * @return array<string, mixed>|null
+     */
+    public function findByKey(string $eventKey): ?array
+    {
+        return $this->db->fetch('SELECT * FROM events WHERE event_key = :event_key', ['event_key' => $eventKey]);
+    }
+
+    /**
+     * События, для которых задача так и не была создана.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function findWithoutJobs(int $limit = 100): array
+    {
+        $dedupe = $this->dedupeConcatSql();
+
+        return $this->db->fetchAll(
+            'SELECT e.* FROM events e
+             WHERE e.status IN (:new, :queued)
+               AND NOT EXISTS (
+                   SELECT 1 FROM jobs j
+                   WHERE j.event_id = e.id OR j.dedupe_key = ' . $dedupe . '
+               )
+             ORDER BY e.id ASC LIMIT ' . max(1, $limit),
+            ['new' => 'new', 'queued' => 'queued']
+        );
+    }
+
+    public function countWithoutJobs(): int
+    {
+        $dedupe = $this->dedupeConcatSql();
+
+        $row = $this->db->fetch(
+            'SELECT COUNT(*) AS cnt FROM events e
+             WHERE e.status IN (:new, :queued)
+               AND NOT EXISTS (
+                   SELECT 1 FROM jobs j
+                   WHERE j.event_id = e.id OR j.dedupe_key = ' . $dedupe . '
+               )',
+            ['new' => 'new', 'queued' => 'queued']
+        );
+
+        return (int) ($row['cnt'] ?? 0);
+    }
+
+    private function dedupeConcatSql(): string
+    {
+        return $this->db->driver() === 'mysql'
+            ? "CONCAT('event:', e.event_key)"
+            : "'event:' || e.event_key";
+    }
+
+    /**
      * @return list<array<string, mixed>>
      */
     public function recent(int $limit = 50): array
@@ -106,5 +400,28 @@ final class EventRepository
         }
 
         return $stats;
+    }
+
+    /**
+     * Удаляет только завершённые события. Необработанные (new/queued)
+     * не удаляются никогда, даже если они старые.
+     */
+    public function purgeProcessed(int $olderThanDays = 30): int
+    {
+        $threshold = Clock::plusSeconds(-1 * max(1, $olderThanDays) * 86400);
+
+        $statement = $this->db->execute(
+            'DELETE FROM events
+             WHERE status IN (:processed, :skipped, :failed)
+               AND COALESCE(processed_at, received_at) < :threshold',
+            [
+                'processed' => 'processed',
+                'skipped' => 'skipped',
+                'failed' => 'failed',
+                'threshold' => $threshold,
+            ]
+        );
+
+        return $statement->rowCount();
     }
 }

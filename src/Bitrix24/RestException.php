@@ -10,9 +10,15 @@ final class RestException extends \RuntimeException
         string $message,
         public readonly string $errorCode = '',
         public readonly string $description = '',
-        public readonly int $httpStatus = 0
+        public readonly int $httpStatus = 0,
+        public readonly bool $ambiguous = false
     ) {
         parent::__construct($message, $httpStatus);
+    }
+
+    public function isAmbiguous(): bool
+    {
+        return $this->ambiguous;
     }
 
     public function isNotFound(): bool

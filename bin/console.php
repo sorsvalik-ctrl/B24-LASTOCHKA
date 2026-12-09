@@ -117,17 +117,19 @@ try {
             break;
 
         case 'queue:retry':
+            $force = isset($options['force']);
+
             if (isset($options['all'])) {
-                out(['retried' => $app->jobs()->retryAllFailed((string) ($options['status'] ?? 'dead'))]);
+                out(['retried' => $app->jobs()->retryAllFailed((string) ($options['status'] ?? 'dead'), $force)]);
                 break;
             }
 
             $id = (int) ($positional[0] ?? 0);
             if ($id <= 0) {
-                throw new RuntimeException('Укажите ID задачи: queue:retry <id> или queue:retry --all');
+                throw new RuntimeException('Укажите ID задачи: queue:retry <id> [--force] или queue:retry --all [--force]');
             }
 
-            $app->jobs()->retry($id);
+            $app->jobs()->retry($id, $force);
             out(['retried' => $id]);
             break;
 
@@ -137,6 +139,26 @@ try {
 
         case 'queue:recover':
             out($app->jobs()->reclaimExpired((int) ($options['limit'] ?? 100)));
+            break;
+
+        case 'queue:recover-events':
+            out($app->worker()->recoverMissingEvents((int) ($options['limit'] ?? 100)));
+            break;
+
+        case 'monitor':
+            out($app->monitor()->snapshot());
+            break;
+
+        case 'events:cleanup':
+            out(['purged' => $app->events()->purgeProcessed((int) ($options['days'] ?? 30))]);
+            break;
+
+        case 'conflicts:list':
+            out($app->conflictLog()->recent((int) ($options['limit'] ?? 50)));
+            break;
+
+        case 'reconcile':
+            out($app->reconciler()->report((int) ($options['limit'] ?? 100)));
             break;
 
         case 'sync:pull':
@@ -201,9 +223,14 @@ try {
                 . "  lastochka:ping                       проверить доступ к API «Ласточки»\n"
                 . "  queue:work [--once] [--limit=N]      обработать очередь\n"
                 . "  queue:list [--status=pending]        список задач\n"
-                . "  queue:retry <id> | --all             повторить задачу(и)\n"
+                . "  queue:retry <id> | --all [--force]    повторить задачу(и)\n"
                 . "  queue:recover                        вернуть задачи с истёкшим lease\n"
+                . "  queue:recover-events                 создать задачи для событий без задач\n"
                 . "  queue:purge [--days=N]               удалить завершённые задачи\n"
+                . "  monitor                              метрики очереди и синхронизации\n"
+                . "  events:cleanup [--days=N]            удалить только обработанные события\n"
+                . "  conflicts:list                       журнал конфликтов полей\n"
+                . "  reconcile [--limit=N]                диагностика расхождений ID\n"
                 . "  sync:pull [b24|lastochka|all] [type] догрузить изменения\n"
                 . "  sync:entity <b24|lastochka> <type> <id>\n"
                 . "  map:list                             таблица соответствия ID\n"

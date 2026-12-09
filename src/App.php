@@ -93,7 +93,11 @@ final class App
 
     public function events(): EventRepository
     {
-        return new EventRepository($this->db());
+        return new EventRepository(
+            $this->db(),
+            $this->jobs(),
+            (string) $this->config()->get('storage.event_payload_mode', 'full')
+        );
     }
 
     public function jobs(): JobRepository
@@ -121,12 +125,24 @@ final class App
         return new SyncLogRepository($this->db());
     }
 
+    public function locks(): \Firmova\LastochkaB24\Storage\Repository\LockRepository
+    {
+        return new \Firmova\LastochkaB24\Storage\Repository\LockRepository($this->db());
+    }
+
+    public function conflictLog(): \Firmova\LastochkaB24\Storage\Repository\ConflictLogRepository
+    {
+        return new \Firmova\LastochkaB24\Storage\Repository\ConflictLogRepository($this->db());
+    }
+
     public function http(): HttpClient
     {
         return $this->httpClient ??= new HttpClient(
             $this->logger(),
             (int) $this->config()->get('http.timeout', 20),
-            (int) $this->config()->get('http.retries', 3)
+            (int) $this->config()->get('http.retries', 3),
+            (int) $this->config()->get('http.connect_timeout', 10),
+            (int) $this->config()->get('http.max_retry_seconds', 60)
         );
     }
 
@@ -200,6 +216,7 @@ final class App
                 'signature' => $this->config()->get('lastochka.signature', []),
                 'timeout' => (int) $this->config()->get('lastochka.timeout', 20),
                 'retries' => (int) $this->config()->get('lastochka.retries', 3),
+                'idempotency_supported' => (bool) $this->config()->get('lastochka.idempotency_supported', false),
             ],
             $this->http(),
             $this->logger()
@@ -232,9 +249,36 @@ final class App
             $this->cursors(),
             $this->jobs(),
             $this->syncLog(),
-            new ConflictResolver($this->config()->section('sync.conflict')),
+            new ConflictResolver(
+                $this->config()->section('sync.conflict'),
+                (int) $this->config()->get('sync.conflict_clock_skew_seconds', 2)
+            ),
             $this->logger(),
-            $this->idempotency()
+            $this->idempotency(),
+            $this->locks(),
+            $this->conflictLog()
+        );
+    }
+
+    public function monitor(): \Firmova\LastochkaB24\Diagnostics\Monitor
+    {
+        return new \Firmova\LastochkaB24\Diagnostics\Monitor(
+            $this->events(),
+            $this->jobs(),
+            $this->cursors(),
+            $this->syncLog(),
+            $this->conflictLog()
+        );
+    }
+
+    public function reconciler(): \Firmova\LastochkaB24\Sync\Reconciler
+    {
+        return new \Firmova\LastochkaB24\Sync\Reconciler(
+            $this->maps(),
+            $this->b24(),
+            $this->lastochka(),
+            $this->mapper(),
+            $this->logger()
         );
     }
 
@@ -245,7 +289,9 @@ final class App
             $this->idempotency(),
             $this->syncEngine(),
             $this->config(),
-            $this->logger()
+            $this->logger(),
+            null,
+            $this->events()
         );
     }
 
@@ -255,7 +301,9 @@ final class App
             (string) $this->config()->get('b24.outgoing_token', ''),
             (string) $this->config()->get('b24.domain', '') ?: null,
             (string) $this->config()->get('b24.member_id', '') ?: null,
-            (string) $this->config()->get('b24.outgoing_token_previous', '') ?: null
+            (string) $this->config()->get('b24.outgoing_token_previous', '') ?: null,
+            (int) $this->config()->get('b24.webhook_tolerance', 300),
+            (bool) $this->config()->get('b24.webhook_require_timestamp', true)
         );
     }
 
@@ -293,7 +341,9 @@ final class App
             $this->logger(),
             (string) $this->config()->get('lastochka.webhook_mode', 'payload') === 'payload',
             (int) $this->config()->get('http.max_body_bytes', 1048576),
-            (array) $this->config()->get('lastochka.allowed_ips', [])
+            (array) $this->config()->get('lastochka.allowed_ips', []),
+            ['application/json'],
+            (bool) $this->config()->get('lastochka.webhook_require_event_id', false)
         );
     }
 

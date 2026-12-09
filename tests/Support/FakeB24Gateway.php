@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Firmova\LastochkaB24\Tests\Support;
 
 use Firmova\LastochkaB24\Bitrix24\GatewayInterface;
+use Firmova\LastochkaB24\Bitrix24\RestException;
 
 /**
  * In-memory заглушка Битрикс24 для тестов синхронизации.
@@ -19,6 +20,16 @@ final class FakeB24Gateway implements GatewayInterface
 
     private int $version = 0;
 
+    /** Номер вызова listChanged (с 1), на котором нужно бросить ошибку. 0 — не падать. */
+    public int $failListChangedAtCall = 0;
+    private int $listChangedCalls = 0;
+
+    /** Следующий create сохранит сущность, но бросит «потерянный ответ». */
+    public bool $ambiguousCreateOnce = false;
+
+    /** Следующий create не сохранит сущность и бросит неоднозначную ошибку. */
+    public bool $dropAmbiguousCreate = false;
+
     public function fetch(string $entityType, string $id): ?array
     {
         return $this->store[$entityType][$id] ?? null;
@@ -26,6 +37,12 @@ final class FakeB24Gateway implements GatewayInterface
 
     public function create(string $entityType, array $fields): string
     {
+        if ($this->dropAmbiguousCreate) {
+            $this->dropAmbiguousCreate = false;
+
+            throw new RestException('Потерян ответ CREATE', 'HTTP_ERROR', '', 0, true);
+        }
+
         $this->sequences[$entityType] = ($this->sequences[$entityType] ?? 0) + 1;
         $id = (string) $this->sequences[$entityType];
 
@@ -33,6 +50,12 @@ final class FakeB24Gateway implements GatewayInterface
             'ID' => $id,
             'DATE_MODIFY' => $this->nextTimestamp(),
         ]);
+
+        if ($this->ambiguousCreateOnce) {
+            $this->ambiguousCreateOnce = false;
+
+            throw new RestException('Потерян ответ CREATE', 'HTTP_ERROR', '', 0, true);
+        }
 
         return $id;
     }
@@ -51,20 +74,48 @@ final class FakeB24Gateway implements GatewayInterface
         unset($this->store[$entityType][$id]);
     }
 
-    public function listChanged(string $entityType, string $since, array $select = [], int $limit = 50): array
-    {
+    public function listChanged(
+        string $entityType,
+        string $since,
+        array $select = [],
+        int $limit = 50,
+        ?string $afterId = null
+    ): array {
+        $this->listChangedCalls++;
+
+        if ($this->failListChangedAtCall > 0 && $this->listChangedCalls === $this->failListChangedAtCall) {
+            throw new RestException('Временная ошибка listChanged', 'HTTP_ERROR', '', 503, false);
+        }
+
         $items = array_values($this->store[$entityType] ?? []);
         $sinceTs = strtotime($since) ?: 0;
 
         $items = array_values(array_filter(
             $items,
-            static fn (array $item): bool => (strtotime((string) ($item['DATE_MODIFY'] ?? '')) ?: 0) > $sinceTs
+            static fn (array $item): bool => (strtotime((string) ($item['DATE_MODIFY'] ?? '')) ?: 0) >= $sinceTs
         ));
 
-        usort(
-            $items,
-            static fn (array $a, array $b): int => strcmp((string) $a['DATE_MODIFY'], (string) $b['DATE_MODIFY'])
-        );
+        usort($items, static function (array $a, array $b): int {
+            $byDate = strcmp((string) ($a['DATE_MODIFY'] ?? ''), (string) ($b['DATE_MODIFY'] ?? ''));
+
+            if ($byDate !== 0) {
+                return $byDate;
+            }
+
+            return (int) ($a['ID'] ?? 0) <=> (int) ($b['ID'] ?? 0);
+        });
+
+        if ($afterId !== null) {
+            $items = array_values(array_filter(
+                $items,
+                static function (array $item) use ($since, $afterId): bool {
+                    $date = (string) ($item['DATE_MODIFY'] ?? '');
+                    $id = (string) ($item['ID'] ?? '');
+
+                    return \Firmova\LastochkaB24\Support\CompositeCursor::compare($date, $id, $since, $afterId) > 0;
+                }
+            ));
+        }
 
         return array_slice($items, 0, $limit);
     }

@@ -7,13 +7,21 @@ namespace Firmova\LastochkaB24\Support;
 /**
  * HTTP-клиент на cURL с повторами, уважением Retry-After и опциональной
  * подписью исходящих запросов. Используется и для Битрикс24, и для «Ласточки».
+ *
+ * Политика повторов зависит от операции:
+ *  - GET/HEAD/OPTIONS можно повторять всегда;
+ *  - PUT/DELETE идемпотентны по HTTP;
+ *  - POST/PATCH повторяются только при подтверждённой поддержке
+ *    Idempotency-Key или если вызывающий код явно разрешил это.
  */
 final class HttpClient
 {
     public function __construct(
         private readonly Logger $logger,
         private readonly int $defaultTimeout = 20,
-        private readonly int $defaultRetries = 3
+        private readonly int $defaultRetries = 3,
+        private readonly int $defaultConnectTimeout = 10,
+        private readonly int $defaultMaxRetrySeconds = 60
     ) {
     }
 
@@ -24,7 +32,11 @@ final class HttpClient
      *   body?: string,
      *   query?: array<string, scalar|null>,
      *   timeout?: int,
+     *   connect_timeout?: int,
      *   retries?: int,
+     *   retry_mode?: 'auto'|'safe'|'idempotent'|'none',
+     *   idempotency_supported?: bool,
+     *   max_retry_seconds?: int,
      *   idempotency_key?: string,
      *   signer?: callable(string, string, string, array<string, string>): array<string, string>,
      *   basic_auth?: array{0: string, 1: string}
@@ -34,7 +46,14 @@ final class HttpClient
     {
         $method = strtoupper($method);
         $timeout = $options['timeout'] ?? $this->defaultTimeout;
-        $retries = $options['retries'] ?? $this->defaultRetries;
+        $connectTimeout = $options['connect_timeout'] ?? min($this->defaultConnectTimeout, $timeout);
+        $retries = max(0, (int) ($options['retries'] ?? $this->defaultRetries));
+        $maxRetrySeconds = max(1, (int) ($options['max_retry_seconds'] ?? $this->defaultMaxRetrySeconds));
+        $retryMode = (string) ($options['retry_mode'] ?? 'auto');
+        $idempotencySupported = (bool) ($options['idempotency_supported'] ?? false);
+        $idempotencyKey = isset($options['idempotency_key']) ? (string) $options['idempotency_key'] : '';
+        $canRetry = $this->canRetry($method, $retryMode, $idempotencySupported, $idempotencyKey);
+        $mutating = in_array($method, ['POST', 'PATCH', 'PUT'], true);
 
         if (!empty($options['query'])) {
             $query = http_build_query($options['query'], '', '&', PHP_QUERY_RFC3986);
@@ -54,8 +73,8 @@ final class HttpClient
             $headers['Content-Type'] = 'application/json';
         }
 
-        if (!empty($options['idempotency_key'])) {
-            $headers['Idempotency-Key'] = (string) $options['idempotency_key'];
+        if ($idempotencyKey !== '') {
+            $headers['Idempotency-Key'] = $idempotencyKey;
         }
 
         foreach (($options['headers'] ?? []) as $name => $value) {
@@ -63,13 +82,12 @@ final class HttpClient
         }
 
         $baseHeaders = $headers;
-
         $attempt = 0;
+        $startedAt = microtime(true);
         $lastError = null;
 
         while ($attempt <= $retries) {
             $attempt++;
-
             $attemptHeaders = $baseHeaders;
 
             if (!empty($options['signer'])) {
@@ -77,25 +95,36 @@ final class HttpClient
                 $attemptHeaders = ($options['signer'])($method, $url, $body, $attemptHeaders);
             }
 
-            [$status, $responseHeaders, $responseBody, $curlError] = $this->send(
+            [$status, $responseHeaders, $responseBody, $curlError, $curlErrno] = $this->send(
                 $method,
                 $url,
                 $body,
                 $attemptHeaders,
                 $timeout,
+                $connectTimeout,
                 $options['basic_auth'] ?? null
             );
 
             if ($curlError !== null) {
-                $lastError = new HttpException("cURL: {$curlError}", 0, '', [], null);
+                $ambiguous = $mutating && $this->isAmbiguousCurlError($curlErrno);
+                $lastError = new HttpException(
+                    "cURL: {$curlError}",
+                    0,
+                    '',
+                    [],
+                    null,
+                    $ambiguous
+                );
+
                 $this->logger->warning('HTTP-запрос завершился ошибкой cURL', [
                     'method' => $method,
                     'url' => $url,
                     'attempt' => $attempt,
                     'error' => $curlError,
+                    'ambiguous' => $ambiguous,
                 ]);
 
-                if ($attempt > $retries) {
+                if (!$canRetry || $attempt > $retries || $this->retryBudgetExceeded($startedAt, $maxRetrySeconds)) {
                     throw $lastError;
                 }
 
@@ -110,21 +139,27 @@ final class HttpClient
                 return $response;
             }
 
+            $ambiguous = $mutating && ($status >= 500 || $status === 408);
             $lastError = new HttpException(
                 "HTTP {$status} при запросе {$method} {$url}",
                 $status,
                 $responseBody,
-                $responseHeaders
+                $responseHeaders,
+                null,
+                $ambiguous
             );
 
-            if (!$lastError->isRetryable() || $attempt > $retries) {
+            // 429/425 означают, что сервер не принял операцию: повторять
+            // безопасно даже для POST. Остальные ошибки — только по политике.
+            $retryAllowed = $status === 429 || $status === 425 || $canRetry;
+
+            if (!$lastError->isRetryable() || !$retryAllowed || $attempt > $retries
+                || $this->retryBudgetExceeded($startedAt, $maxRetrySeconds)
+            ) {
                 throw $lastError;
             }
 
-            $retryAfter = $response->header('retry-after');
-            $delay = $retryAfter !== null && ctype_digit($retryAfter)
-                ? min(60, (int) $retryAfter)
-                : $this->backoffSeconds($attempt);
+            $delay = $this->retryDelay($response, $attempt);
 
             $this->logger->warning('Повтор HTTP-запроса после ошибки', [
                 'method' => $method,
@@ -140,10 +175,62 @@ final class HttpClient
         throw $lastError ?? new HttpException('HTTP-запрос не выполнен');
     }
 
+    private function canRetry(string $method, string $retryMode, bool $idempotencySupported, string $idempotencyKey): bool
+    {
+        $safe = in_array($method, ['GET', 'HEAD', 'OPTIONS'], true);
+        $idempotent = $safe || in_array($method, ['PUT', 'DELETE'], true);
+
+        return match ($retryMode) {
+            'none' => false,
+            'safe' => $safe,
+            'idempotent' => $idempotent,
+            default => $idempotent
+                || (in_array($method, ['POST', 'PATCH'], true)
+                    && $idempotencySupported
+                    && $idempotencyKey !== ''),
+        };
+    }
+
+    private function isAmbiguousCurlError(int $errno): bool
+    {
+        // Таймаут, пустой ответ, обрыв при отправке/получении: запрос мог
+        // быть доставлен и выполнен.
+        return in_array($errno, [
+            28, // CURLE_OPERATION_TIMEDOUT
+            52, // CURLE_GOT_NOTHING
+            55, // CURLE_SEND_ERROR
+            56, // CURLE_RECV_ERROR
+        ], true);
+    }
+
+    private function retryBudgetExceeded(float $startedAt, int $maxRetrySeconds): bool
+    {
+        return (microtime(true) - $startedAt) >= $maxRetrySeconds;
+    }
+
+    private function retryDelay(HttpResponse $response, int $attempt): int
+    {
+        $retryAfter = $response->header('retry-after');
+
+        if ($retryAfter !== null && $retryAfter !== '') {
+            if (ctype_digit(trim($retryAfter))) {
+                return min(60, max(1, (int) trim($retryAfter)));
+            }
+
+            $timestamp = strtotime($retryAfter);
+
+            if ($timestamp !== false) {
+                return min(60, max(1, $timestamp - time()));
+            }
+        }
+
+        return $this->backoffSeconds($attempt);
+    }
+
     /**
      * @param array<string, string> $headers
      * @param array{0: string, 1: string}|null $basicAuth
-     * @return array{0: int, 1: array<string, string>, 2: string, 3: string|null}
+     * @return array{0: int, 1: array<string, string>, 2: string, 3: string|null, 4: int}
      */
     private function send(
         string $method,
@@ -151,11 +238,12 @@ final class HttpClient
         string $body,
         array $headers,
         int $timeout,
+        int $connectTimeout,
         ?array $basicAuth
     ): array {
         $handle = curl_init($url);
         if ($handle === false) {
-            return [0, [], '', 'Не удалось инициализировать cURL'];
+            return [0, [], '', 'Не удалось инициализировать cURL', 0];
         }
 
         $headerLines = [];
@@ -170,7 +258,7 @@ final class HttpClient
             CURLOPT_CUSTOMREQUEST => $method,
             CURLOPT_HTTPHEADER => $headerLines,
             CURLOPT_TIMEOUT => $timeout,
-            CURLOPT_CONNECTTIMEOUT => min(10, $timeout),
+            CURLOPT_CONNECTTIMEOUT => $connectTimeout,
             CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_SSL_VERIFYHOST => 2,
@@ -203,14 +291,15 @@ final class HttpClient
 
         $responseBody = curl_exec($handle);
         $curlError = curl_error($handle);
+        $curlErrno = curl_errno($handle);
         $status = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
         curl_close($handle);
 
         if ($responseBody === false) {
-            return [0, [], '', $curlError !== '' ? $curlError : 'Неизвестная ошибка cURL'];
+            return [0, [], '', $curlError !== '' ? $curlError : 'Неизвестная ошибка cURL', $curlErrno];
         }
 
-        return [$status, $responseHeaders, (string) $responseBody, null];
+        return [$status, $responseHeaders, (string) $responseBody, null, 0];
     }
 
     private function sleepBackoff(int $attempt): void

@@ -17,7 +17,9 @@ final class WebhookVerifier
         private readonly string $applicationToken,
         private readonly ?string $expectedDomain = null,
         private readonly ?string $expectedMemberId = null,
-        private readonly ?string $previousToken = null
+        private readonly ?string $previousToken = null,
+        private readonly int $toleranceSeconds = 0,
+        private readonly bool $requireTimestamp = false
     ) {
     }
 
@@ -53,15 +55,33 @@ final class WebhookVerifier
 
         if ($this->expectedDomain !== null && $this->expectedDomain !== '') {
             $domain = (string) ($auth['domain'] ?? '');
-            if ($domain !== '' && !hash_equals($this->expectedDomain, $domain)) {
+
+            // Если домен объявлен обязательным, его отсутствие — отказ,
+            // а не пропуск проверки.
+            if ($domain === '' || !hash_equals($this->expectedDomain, $domain)) {
                 throw new WebhookVerificationException('Событие пришло с неожиданного домена');
             }
         }
 
         if ($this->expectedMemberId !== null && $this->expectedMemberId !== '') {
             $memberId = (string) ($auth['member_id'] ?? '');
-            if ($memberId !== '' && !hash_equals($this->expectedMemberId, $memberId)) {
+
+            if ($memberId === '' || !hash_equals($this->expectedMemberId, $memberId)) {
                 throw new WebhookVerificationException('Событие пришло из другого портала (member_id)');
+            }
+        }
+
+        if ($this->requireTimestamp || $this->toleranceSeconds > 0) {
+            $ts = $payload['ts'] ?? null;
+
+            if (!is_numeric($ts)) {
+                throw new WebhookVerificationException('В событии отсутствует корректный timestamp');
+            }
+
+            $skew = abs(time() - (int) $ts);
+
+            if ($skew > max(1, $this->toleranceSeconds)) {
+                throw new WebhookVerificationException('Timestamp события вне допустимого окна (replay?)');
             }
         }
     }

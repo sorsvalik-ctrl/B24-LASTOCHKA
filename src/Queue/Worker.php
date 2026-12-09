@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace Firmova\LastochkaB24\Queue;
 
+use Firmova\LastochkaB24\Storage\Repository\EventRepository;
 use Firmova\LastochkaB24\Storage\Repository\IdempotencyRepository;
 use Firmova\LastochkaB24\Storage\Repository\JobRepository;
+use Firmova\LastochkaB24\Sync\AmbiguousCreateException;
 use Firmova\LastochkaB24\Sync\SyncEngine;
 use Firmova\LastochkaB24\Support\Config;
 use Firmova\LastochkaB24\Support\Logger;
@@ -20,7 +22,8 @@ final class Worker
         private readonly SyncEngine $engine,
         private readonly Config $config,
         private readonly Logger $logger,
-        ?string $workerId = null
+        ?string $workerId = null,
+        private readonly ?EventRepository $events = null
     ) {
         $this->workerId = $workerId ?? ((gethostname() ?: 'host') . ':' . getmypid() . ':' . bin2hex(random_bytes(4)));
     }
@@ -32,6 +35,10 @@ final class Worker
     {
         $stats = ['processed' => 0, 'done' => 0, 'retried' => 0, 'dead' => 0];
         $leaseSeconds = max(30, (int) $this->config->get('queue.lease_seconds', 900));
+        $configuredHeartbeat = (int) $this->config->get('queue.heartbeat_interval_seconds', 0);
+        $heartbeatInterval = $configuredHeartbeat > 0
+            ? min(60, max(5, $configuredHeartbeat))
+            : min(60, max(5, intdiv($leaseSeconds, 3)));
 
         $recovered = $this->jobs->reclaimExpired(200);
         if ($recovered['requeued'] > 0 || $recovered['dead'] > 0) {
@@ -60,18 +67,49 @@ final class Worker
 
             $stats['processed']++;
             $jobId = (int) $job['id'];
+            $leaseToken = (string) ($job['lease_token'] ?? '');
+            $eventId = $this->eventId($job);
+
+            $heartbeat = new LeaseHeartbeat(
+                $this->jobs,
+                $jobId,
+                $this->workerId,
+                $leaseToken,
+                $leaseSeconds,
+                $heartbeatInterval,
+                $this->logger
+            );
+            $heartbeat->start();
 
             try {
                 $result = $this->dispatch($job);
-                $completed = $this->jobs->complete($jobId, $this->workerId);
-                $stats['done']++;
+                $heartbeat->stop();
+
+                // Перед фиксацией результата обязательно убеждаемся, что
+                // lease всё ещё наш. Если нет — результат устарел.
+                if ($heartbeat->failed() || !$heartbeat->touch()) {
+                    $this->logger->warning('Lease потерян до завершения задачи; результат не фиксируется', [
+                        'job_id' => $jobId,
+                        'worker_id' => $this->workerId,
+                    ]);
+
+                    continue;
+                }
+
+                $completed = $this->jobs->complete($jobId, $this->workerId, $leaseToken !== '' ? $leaseToken : null);
 
                 if (!$completed) {
                     $this->logger->warning('Задача завершена, но lease уже был потерян', [
                         'job_id' => $jobId,
                         'worker_id' => $this->workerId,
                     ]);
+
+                    continue;
                 }
+
+                $stats['done']++;
+
+                $this->markEventProcessed($eventId);
 
                 $this->logger->info('Задача очереди выполнена', [
                     'job_id' => $jobId,
@@ -81,7 +119,44 @@ final class Worker
                     'result' => $result,
                 ]);
             } catch (\Throwable $e) {
-                $status = $this->jobs->fail($jobId, $e->getMessage(), null, $this->workerId);
+                $heartbeat->stop();
+
+                // Неоднозначный CREATE нельзя повторять автоматически:
+                // внешняя сущность могла уже создаться.
+                if ($e instanceof AmbiguousCreateException && !$this->retryAmbiguousCreate()) {
+                    $killed = $this->jobs->kill(
+                        $jobId,
+                        $e->getMessage(),
+                        $this->workerId,
+                        $leaseToken !== '' ? $leaseToken : null
+                    );
+
+                    if ($killed) {
+                        $stats['dead']++;
+                        $this->markEventFailed($eventId, $e->getMessage());
+                        $this->logger->error('Задача переведена в DLQ: неоднозначный результат CREATE', [
+                            'job_id' => $jobId,
+                            'worker_id' => $this->workerId,
+                            'job_type' => $job['job_type'],
+                            'error' => $e->getMessage(),
+                        ]);
+                    } else {
+                        $this->logger->warning('Не удалось перевести задачу в DLQ: lease потерян', [
+                            'job_id' => $jobId,
+                            'worker_id' => $this->workerId,
+                        ]);
+                    }
+
+                    continue;
+                }
+
+                $status = $this->jobs->fail(
+                    $jobId,
+                    $e->getMessage(),
+                    null,
+                    $this->workerId,
+                    $leaseToken !== '' ? $leaseToken : null
+                );
 
                 if ($status === 'stale') {
                     $this->logger->warning('Задача завершилась ошибкой, но lease уже был потерян', [
@@ -94,6 +169,10 @@ final class Worker
                 }
 
                 $stats[$status === 'dead' ? 'dead' : 'retried']++;
+
+                if ($status === 'dead') {
+                    $this->markEventFailed($eventId, $e->getMessage());
+                }
 
                 $this->logger->error('Задача очереди завершилась ошибкой', [
                     'job_id' => $jobId,
@@ -109,6 +188,69 @@ final class Worker
         }
 
         return $stats;
+    }
+
+    /**
+     * Восстанавливает события, у которых нет задачи. Безопасно запускать
+     * повторно: уникальный dedupe_key не даст создать вторую задачу.
+     *
+     * @return array{recovered: int, skipped: int, duplicate: int}
+     */
+    public function recoverMissingEvents(int $limit = 100): array
+    {
+        $result = ['recovered' => 0, 'skipped' => 0, 'duplicate' => 0];
+
+        if ($this->events === null) {
+            return $result;
+        }
+
+        foreach ($this->events->findWithoutJobs($limit) as $event) {
+            $payload = json_decode((string) $event['payload'], true);
+            $payload = is_array($payload) ? $payload : [];
+            $type = (string) $event['entity_type'];
+            $id = (string) $event['entity_id'];
+            $source = (string) $event['source'];
+            $eventType = (string) $event['event_type'];
+
+            if ($source === 'b24') {
+                $action = str_ends_with($eventType, 'ADD')
+                    ? 'add'
+                    : (str_ends_with($eventType, 'DELETE') ? 'delete' : 'update');
+                $job = $this->engine->planB24Event([
+                    'entity_type' => $type,
+                    'entity_id' => $id,
+                    'action' => $action,
+                ]);
+            } else {
+                $action = isset($payload['action']) && is_string($payload['action']) ? $payload['action'] : 'update';
+                $version = isset($payload['version']) && is_numeric($payload['version']) ? (int) $payload['version'] : null;
+                $job = $this->engine->planLastochkaEvent([
+                    'entity_type' => $type,
+                    'entity_id' => $id,
+                    'action' => $action,
+                    'version' => $version,
+                ]);
+            }
+
+            $accepted = $this->events->accept(
+                $source,
+                (string) $event['event_key'],
+                $eventType,
+                $type,
+                $id,
+                $payload,
+                $job
+            );
+
+            match ($accepted['status']) {
+                'recovered' => $result['recovered']++,
+                'accepted' => $result['recovered']++,
+                'ignored' => $result['skipped']++,
+                default => $result['duplicate']++,
+            };
+        }
+
+        return $result;
     }
 
     /**
@@ -181,8 +323,62 @@ final class Worker
             'maintenance.cleanup' => [
                 'jobs_purged' => $this->jobs->purgeCompleted((int) $this->config->get('sync.retention_days', 14)),
                 'idempotency_purged' => $this->idempotency->cleanup((int) $this->config->get('sync.retention_days', 14)),
+                'events_purged' => $this->events?->purgeProcessed(
+                    (int) $this->config->get('storage.event_retention_days', 30)
+                ) ?? 0,
             ],
             default => throw new \RuntimeException('Неизвестный тип задачи: ' . $job['job_type']),
         };
+    }
+
+    /**
+     * @param array<string, mixed> $job
+     */
+    private function eventId(array $job): ?int
+    {
+        if (isset($job['event_id']) && $job['event_id'] !== null && $job['event_id'] !== '') {
+            return (int) $job['event_id'];
+        }
+
+        $payload = $job['payload_decoded'] ?? [];
+
+        return is_array($payload) && isset($payload['event_id']) ? (int) $payload['event_id'] : null;
+    }
+
+    private function markEventProcessed(?int $eventId): void
+    {
+        if ($eventId === null || $this->events === null) {
+            return;
+        }
+
+        try {
+            $this->events->markProcessed($eventId);
+        } catch (\Throwable $e) {
+            $this->logger->warning('Не удалось отметить событие обработанным', [
+                'event_id' => $eventId,
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    private function markEventFailed(?int $eventId, string $error): void
+    {
+        if ($eventId === null || $this->events === null) {
+            return;
+        }
+
+        try {
+            $this->events->markFailed($eventId, $error);
+        } catch (\Throwable $e) {
+            $this->logger->warning('Не удалось отметить событие ошибочным', [
+                'event_id' => $eventId,
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    private function retryAmbiguousCreate(): bool
+    {
+        return (bool) $this->config->get('sync.retry_ambiguous_create', false);
     }
 }

@@ -43,4 +43,44 @@ final class SyncLogRepository
     {
         return $this->db->fetchAll('SELECT * FROM sync_log ORDER BY id DESC LIMIT ' . max(1, $limit));
     }
+
+    /**
+     * @return array<string, string> direction => последний успешный UTC
+     */
+    public function lastSuccessByDirection(): array
+    {
+        $rows = $this->db->fetchAll(
+            "SELECT direction, MAX(created_at) AS last_at
+             FROM sync_log WHERE result = :result GROUP BY direction",
+            ['result' => 'ok']
+        );
+        $result = [];
+
+        foreach ($rows as $row) {
+            $result[(string) $row['direction']] = (string) $row['last_at'];
+        }
+
+        return $result;
+    }
+
+    public function countByResult(string $result): int
+    {
+        $row = $this->db->fetch(
+            'SELECT COUNT(*) AS cnt FROM sync_log WHERE result = :result',
+            ['result' => $result]
+        );
+
+        return (int) ($row['cnt'] ?? 0);
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    public function recentFailures(int $limit = 20): array
+    {
+        return $this->db->fetchAll(
+            'SELECT * FROM sync_log WHERE result <> :ok ORDER BY id DESC LIMIT ' . max(1, $limit),
+            ['ok' => 'ok']
+        );
+    }
 }

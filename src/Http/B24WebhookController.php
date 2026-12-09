@@ -22,7 +22,8 @@ final class B24WebhookController
         private readonly SyncEngine $engine,
         private readonly Logger $logger,
         private readonly int $maxBodyBytes = 1048576,
-        private readonly array $allowedIps = []
+        private readonly array $allowedIps = [],
+        private readonly array $allowedContentTypes = ['application/json', 'application/x-www-form-urlencoded', 'multipart/form-data']
     ) {
     }
 
@@ -33,6 +34,13 @@ final class B24WebhookController
                 'ip' => (string) ($_SERVER['REMOTE_ADDR'] ?? ''),
             ]);
             JsonResponse::send(403, ['status' => 'forbidden', 'reason' => 'ip_not_allowed']);
+
+            return;
+        }
+
+        if (!$this->isContentTypeAllowed()) {
+            $this->logger->warning('Отклонён вебхук Битрикс24: недопустимый Content-Type');
+            JsonResponse::send(415, ['status' => 'unsupported_media_type']);
 
             return;
         }
@@ -71,48 +79,92 @@ final class B24WebhookController
             return;
         }
 
-        $ts = $payload['ts'] ?? null;
-        $eventKey = implode(':', [
-            'b24',
-            $event['event'],
-            $event['entity_type'],
-            $event['entity_id'],
-            is_scalar($ts) ? (string) $ts : hash('sha256', $raw),
+        $eventKey = $this->eventKeyFor($payload, $event, $raw);
+
+        $job = $this->engine->planB24Event([
+            'entity_type' => $event['entity_type'],
+            'entity_id' => $event['entity_id'],
+            'action' => $event['action'],
         ]);
 
-        $eventId = $this->events->store(
+        $accepted = $this->events->accept(
             'b24',
             $eventKey,
             $event['event'],
             $event['entity_type'],
             $event['entity_id'],
-            $payload
+            $payload,
+            $job
         );
 
-        if ($eventId === null) {
-            JsonResponse::send(200, ['status' => 'duplicate']);
-
-            return;
-        }
-
-        $enqueued = $this->engine->enqueueB24Event([
-            'entity_type' => $event['entity_type'],
-            'entity_id' => $event['entity_id'],
-            'action' => $event['action'],
-        ]);
-
-        if ($enqueued) {
-            $this->events->markProcessed($eventId);
-        } else {
-            $this->events->markSkipped($eventId, 'direction_off');
-        }
-
         JsonResponse::send(200, [
-            'status' => $enqueued ? 'accepted' : 'ignored',
+            'status' => $accepted['status'],
             'entity_type' => $event['entity_type'],
             'entity_id' => $event['entity_id'],
             'action' => $event['action'],
         ]);
+    }
+
+    /**
+     * Ключ дедупликации B24. Одного ts недостаточно: два разных изменения
+     * одной сущности в одну секунду иначе схлопнулись бы в дубль.
+     *
+     * @param array<string, mixed> $payload
+     * @param array{event: string, entity_type: string, action: string, entity_id: ?string, occurred_at: string} $event
+     */
+    public function eventKeyFor(array $payload, array $event, string $raw): string
+    {
+        $ts = $payload['ts'] ?? null;
+        $data = $payload['data'] ?? $payload;
+        $dataHash = hash(
+            'sha256',
+            json_encode($this->canonicalize($data), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: $raw
+        );
+
+        return implode(':', [
+            'b24',
+            $event['event'],
+            $event['entity_type'],
+            (string) $event['entity_id'],
+            is_scalar($ts) ? (string) $ts : '',
+            $dataHash,
+        ]);
+    }
+
+    /**
+     * @param mixed $value
+     * @return mixed
+     */
+    private function canonicalize(mixed $value): mixed
+    {
+        if (!is_array($value)) {
+            return $value;
+        }
+
+        if (!array_is_list($value)) {
+            ksort($value);
+        }
+
+        foreach ($value as $key => $item) {
+            $value[$key] = $this->canonicalize($item);
+        }
+
+        return $value;
+    }
+
+    public function isContentTypeAllowed(): bool
+    {
+        $contentType = strtolower(trim((string) ($_SERVER['CONTENT_TYPE'] ?? $_SERVER['HTTP_CONTENT_TYPE'] ?? '')));
+
+        if ($contentType === '') {
+            // Некоторые прокси не передают Content-Type. Тело всё равно
+            // проверяется парсером и ограничением размера.
+            return true;
+        }
+
+        $base = trim(explode(';', $contentType, 2)[0]);
+
+        return in_array($base, $this->allowedContentTypes, true);
     }
 
     private function isIpAllowed(): bool

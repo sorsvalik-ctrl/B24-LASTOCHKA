@@ -16,6 +16,9 @@ final class Logger
         'api_key', 'apikey', 'access_token', 'refresh_token', 'application_token',
         'webhook', 'cookie', 'private_key',
         'phone', 'email', 'last_name', 'first_name', 'middle_name', 'fio',
+        'address', 'inn', 'kpp', 'ogrn', 'snils', 'passport', 'birth',
+        'contract', 'client_name', 'contact_name', 'recipient',
+        'client_id', 'client_external_id', 'clientb24id', 'clientlastochkaid', 'customer_id',
     ];
 
     public function __construct(
@@ -82,7 +85,8 @@ final class Logger
             return;
         }
 
-        fwrite(STDERR, $line);
+        // STDERR не определён в web SAPI (FPM/Apache).
+        file_put_contents('php://stderr', $line, FILE_APPEND);
     }
 
     /**
@@ -142,6 +146,6 @@ final class Logger
             $value
         ) ?? $value;
 
-        return $value;
+        return PiiMasker::maskString($value);
     }
 }

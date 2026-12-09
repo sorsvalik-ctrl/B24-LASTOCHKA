@@ -46,19 +46,23 @@ final class RestClient
                 $response = $this->http->request('POST', $url, [
                     'json' => $params === [] ? new \stdClass() : $params,
                     'timeout' => 30,
+                    // REST Битрикс24 всегда POST, поэтому тип операции
+                    // определяется именем метода, а не HTTP-глаголом.
+                    'retry_mode' => $this->isReadOnlyMethod($method) ? 'safe' : 'none',
                 ]);
             } catch (HttpException $e) {
                 $this->logger->error('Ошибка HTTP при вызове метода Битрикс24', [
                     'method' => $method,
                     'status' => $e->status,
-                    'body' => $e->body,
+                    'body' => mb_substr(\Firmova\LastochkaB24\Support\PiiMasker::maskString($e->body), 0, 500),
                 ]);
 
                 throw new RestException(
                     "HTTP-ошибка при вызове {$method}: {$e->getMessage()}",
                     'HTTP_ERROR',
                     $e->body,
-                    $e->status
+                    $e->status,
+                    $e->isAmbiguous()
                 );
             }
 
@@ -186,7 +190,7 @@ final class RestClient
 
             $next = $response['next'] ?? null;
 
-            if ($next === null) {
+            if ($next === null || (int) $next <= $start) {
                 break;
             }
 
@@ -207,6 +211,17 @@ final class RestClient
 
             return false;
         }
+    }
+
+    private function isReadOnlyMethod(string $method): bool
+    {
+        $method = strtolower($method);
+
+        return $method === 'profile'
+            || str_ends_with($method, '.get')
+            || str_ends_with($method, '.list')
+            || str_ends_with($method, '.fields')
+            || str_ends_with($method, '.types');
     }
 
     private function isRateLimitError(string $error): bool

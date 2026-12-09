@@ -41,6 +41,24 @@ final class CursorRepository
     }
 
     /**
+     * @return array<string, array{value: string, updated_at: string}>
+     */
+    public function allWithUpdatedAt(): array
+    {
+        $rows = $this->db->fetchAll('SELECT name, value, updated_at FROM cursors ORDER BY name');
+        $result = [];
+
+        foreach ($rows as $row) {
+            $result[(string) $row['name']] = [
+                'value' => (string) $row['value'],
+                'updated_at' => (string) $row['updated_at'],
+            ];
+        }
+
+        return $result;
+    }
+
+    /**
      * @return array<string, string>
      */
     public function all(): array

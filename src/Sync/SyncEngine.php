@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Firmova\LastochkaB24\Sync;
 
 use Firmova\LastochkaB24\Bitrix24\GatewayInterface;
+use Firmova\LastochkaB24\Bitrix24\RestException;
 use Firmova\LastochkaB24\Lastochka\ApiException;
 use Firmova\LastochkaB24\Lastochka\ClientInterface;
 use Firmova\LastochkaB24\Storage\Repository\CursorRepository;
@@ -13,6 +14,7 @@ use Firmova\LastochkaB24\Storage\Repository\JobRepository;
 use Firmova\LastochkaB24\Storage\Repository\MapRepository;
 use Firmova\LastochkaB24\Storage\Repository\SyncLogRepository;
 use Firmova\LastochkaB24\Support\Clock;
+use Firmova\LastochkaB24\Support\CompositeCursor;
 use Firmova\LastochkaB24\Support\Config;
 use Firmova\LastochkaB24\Support\DateWindow;
 use Firmova\LastochkaB24\Support\Logger;
@@ -38,27 +40,131 @@ final class SyncEngine
         private readonly SyncLogRepository $log,
         private readonly ConflictResolver $conflicts,
         private readonly Logger $logger,
-        private readonly IdempotencyRepository $idempotency
+        private readonly IdempotencyRepository $idempotency,
+        private readonly ?\Firmova\LastochkaB24\Storage\Repository\LockRepository $locks = null,
+        private readonly ?\Firmova\LastochkaB24\Storage\Repository\ConflictLogRepository $conflictLog = null
     ) {
+    }
+
+    /**
+     * Сериализует синхронизацию одной сущности между процессами.
+     *
+     * @template T
+     * @param callable(): T $callback
+     * @return T
+     */
+    private function withEntityLock(string $name, callable $callback): mixed
+    {
+        if ($this->locks === null) {
+            return $callback();
+        }
+
+        $owner = (gethostname() ?: 'host') . ':' . getmypid() . ':' . bin2hex(random_bytes(4));
+        $ttl = max(5, (int) $this->config->get('sync.lock_ttl_seconds', 600));
+
+        if (!$this->locks->acquire($name, $owner, $ttl)) {
+            throw new SyncException('Сущность уже синхронизируется другим процессом: ' . $name);
+        }
+
+        try {
+            return $callback();
+        } finally {
+            $this->locks->release($name, $owner);
+        }
+    }
+
+    /**
+     * Возвращает описание задачи для события Битрикс24 или null, если
+     * направление выключено. Используется контроллером для атомарной
+     * записи события и задачи в одной транзакции.
+     *
+     * @param array{entity_type: string, entity_id: string, action: string} $event
+     * @return array{type: string, payload: array<string, mixed>}|null
+     */
+    public function planB24Event(array $event): ?array
+    {
+        $type = $event['entity_type'];
+
+        if (!$this->enabled($type) || !$this->allowed($type, 'b24')) {
+            return null;
+        }
+
+        return [
+            'type' => 'b24.entity.sync',
+            'payload' => [
+                'entity_type' => $type,
+                'entity_id' => $event['entity_id'],
+                'action' => $event['action'],
+                'correlation_id' => Uuid::v4(),
+            ],
+        ];
+    }
+
+    /**
+     * @param array{entity_type: string, entity_id: string, action: string, version?: ?int} $event
+     * @return array{type: string, payload: array<string, mixed>}|null
+     */
+    public function planLastochkaEvent(array $event): ?array
+    {
+        $type = $event['entity_type'];
+
+        if (!$this->enabled($type) || !$this->allowed($type, 'lastochka')) {
+            return null;
+        }
+
+        return [
+            'type' => 'lastochka.entity.sync',
+            'payload' => [
+                'entity_type' => $type,
+                'entity_id' => $event['entity_id'],
+                'action' => $event['action'],
+                'version' => $event['version'] ?? null,
+                'correlation_id' => Uuid::v4(),
+            ],
+        ];
+    }
+
+    /**
+     * @param array{entity_type: string, entity_id: string, action: string, payload: array<string, mixed>, version?: ?int} $event
+     * @return array{type: string, payload: array<string, mixed>}|null
+     */
+    public function planLastochkaPayload(array $event): ?array
+    {
+        $type = $event['entity_type'];
+
+        if (!$this->enabled($type) || !$this->allowed($type, 'lastochka')) {
+            return null;
+        }
+
+        return [
+            'type' => 'lastochka.payload.sync',
+            'payload' => [
+                'entity_type' => $type,
+                'entity_id' => $event['entity_id'],
+                'action' => $event['action'],
+                'version' => $event['version'] ?? null,
+                'payload' => $event['payload'],
+                'correlation_id' => Uuid::v4(),
+            ],
+        ];
     }
 
     /**
      * @param array{entity_type: string, entity_id: string, action: string} $event
      */
-    public function enqueueB24Event(array $event): bool
+    public function enqueueB24Event(array $event, ?string $dedupeKey = null, ?int $eventId = null): bool
     {
-        $type = $event['entity_type'];
+        $spec = $this->planB24Event($event);
 
-        if (!$this->enabled($type) || !$this->allowed($type, 'b24')) {
+        if ($spec === null) {
             return false;
         }
 
-        $this->jobs->push('b24.entity.sync', [
-            'entity_type' => $type,
-            'entity_id' => $event['entity_id'],
-            'action' => $event['action'],
-            'correlation_id' => Uuid::v4(),
-        ]);
+        if ($dedupeKey !== null) {
+            $this->jobs->pushUnique($spec['type'], $spec['payload'], $dedupeKey, null, 8, 'default', $eventId);
+        } else {
+            $this->jobs->push($spec['type'], $spec['payload'], null, 8, 'default', null, $eventId);
+        }
 
         return true;
     }
@@ -66,21 +172,19 @@ final class SyncEngine
     /**
      * @param array{entity_type: string, entity_id: string, action: string, version?: ?int} $event
      */
-    public function enqueueLastochkaEvent(array $event): bool
+    public function enqueueLastochkaEvent(array $event, ?string $dedupeKey = null, ?int $eventId = null): bool
     {
-        $type = $event['entity_type'];
+        $spec = $this->planLastochkaEvent($event);
 
-        if (!$this->enabled($type) || !$this->allowed($type, 'lastochka')) {
+        if ($spec === null) {
             return false;
         }
 
-        $this->jobs->push('lastochka.entity.sync', [
-            'entity_type' => $type,
-            'entity_id' => $event['entity_id'],
-            'action' => $event['action'],
-            'version' => $event['version'] ?? null,
-            'correlation_id' => Uuid::v4(),
-        ]);
+        if ($dedupeKey !== null) {
+            $this->jobs->pushUnique($spec['type'], $spec['payload'], $dedupeKey, null, 8, 'default', $eventId);
+        } else {
+            $this->jobs->push($spec['type'], $spec['payload'], null, 8, 'default', null, $eventId);
+        }
 
         return true;
     }
@@ -88,22 +192,19 @@ final class SyncEngine
     /**
      * @param array{entity_type: string, entity_id: string, action: string, payload: array<string, mixed>, version?: ?int} $event
      */
-    public function enqueueLastochkaPayload(array $event): bool
+    public function enqueueLastochkaPayload(array $event, ?string $dedupeKey = null, ?int $eventId = null): bool
     {
-        $type = $event['entity_type'];
+        $spec = $this->planLastochkaPayload($event);
 
-        if (!$this->enabled($type) || !$this->allowed($type, 'lastochka')) {
+        if ($spec === null) {
             return false;
         }
 
-        $this->jobs->push('lastochka.payload.sync', [
-            'entity_type' => $type,
-            'entity_id' => $event['entity_id'],
-            'action' => $event['action'],
-            'version' => $event['version'] ?? null,
-            'payload' => $event['payload'],
-            'correlation_id' => Uuid::v4(),
-        ]);
+        if ($dedupeKey !== null) {
+            $this->jobs->pushUnique($spec['type'], $spec['payload'], $dedupeKey, null, 8, 'default', $eventId);
+        } else {
+            $this->jobs->push($spec['type'], $spec['payload'], null, 8, 'default', null, $eventId);
+        }
 
         return true;
     }
@@ -112,6 +213,17 @@ final class SyncEngine
      * @return array{status: string, action?: string, lastochka_id?: string, reason?: string}
      */
     public function syncFromB24(string $type, string $id, ?string $correlationId = null): array
+    {
+        return $this->withEntityLock(
+            'b24:' . $type . ':' . $id,
+            fn (): array => $this->doSyncFromB24($type, $id, $correlationId)
+        );
+    }
+
+    /**
+     * @return array{status: string, action?: string, lastochka_id?: string, reason?: string}
+     */
+    private function doSyncFromB24(string $type, string $id, ?string $correlationId = null): array
     {
         $correlationId ??= Uuid::v4();
 
@@ -182,7 +294,9 @@ final class SyncEngine
         if ($existingRaw !== null && $lastochkaId !== null && $lastochkaId !== '') {
             $existing = $this->mapper->toCanonical($type, $existingRaw, 'lastochka');
             $existing = $this->enrichLinks($type, $existing, 'lastochka');
-            $merged = $this->conflicts->resolve($type, $canonical, $existing, 'b24');
+            $resolution = $this->conflicts->resolveWithReport($type, $canonical, $existing, 'b24');
+            $merged = $resolution['data'];
+            $this->logConflicts($correlationId, $type, $id, $lastochkaId, $resolution['conflicts'], 'b24');
             $payload = $this->mapper->fromCanonical($type, $merged, 'lastochka');
             $idempotencyKey = $this->idempotencyKey('b24_to_lastochka', $type, $id, $hash);
             $cached = $this->idempotency->get($idempotencyKey);
@@ -197,7 +311,7 @@ final class SyncEngine
                 ]);
             } else {
                 $result = $this->lastochka->update($resource, $lastochkaId, $payload, $idempotencyKey);
-                $this->idempotency->put($idempotencyKey, $result);
+                $this->safeIdempotencyPut($idempotencyKey, $result);
             }
 
             $lastochkaId = (string) ($result['id'] ?? $lastochkaId);
@@ -216,8 +330,33 @@ final class SyncEngine
                     'operation' => 'create',
                 ]);
             } else {
-                $result = $this->lastochka->create($resource, $payload, $idempotencyKey);
-                $this->idempotency->put($idempotencyKey, $result);
+                try {
+                    $result = $this->lastochka->create($resource, $payload, $idempotencyKey);
+                    $this->safeIdempotencyPut($idempotencyKey, $result);
+                } catch (ApiException $e) {
+                    if (!$e->isAmbiguous()) {
+                        throw $e;
+                    }
+
+                    // Сервер мог создать сущность, но ответ потерян.
+                    // Пытаемся найти её по стабильному внешнему ID, а не
+                    // создавать повторно вслепую.
+                    $this->logger->warning('Неоднозначный результат CREATE в «Ласточке», запускаем reconciliation', [
+                        'entity_type' => $type,
+                        'b24_id' => $id,
+                    ]);
+
+                    $found = $this->findInLastochka($type, $canonical);
+
+                    if ($found === null) {
+                        throw new AmbiguousCreateException(
+                            "Неоднозначный результат создания {$type} в «Ласточке» (B24 ID {$id}); "
+                            . 'сущность не найдена по external_id — требуется ручная проверка'
+                        );
+                    }
+
+                    $result = $found;
+                }
             }
 
             $lastochkaId = (string) ($result['id'] ?? '');
@@ -247,6 +386,17 @@ final class SyncEngine
      * @return array{status: string, action?: string, b24_id?: string, reason?: string}
      */
     public function syncFromLastochka(string $type, string $id, ?string $correlationId = null, ?string $action = null, ?int $version = null): array
+    {
+        return $this->withEntityLock(
+            'lastochka:' . $type . ':' . $id,
+            fn (): array => $this->doSyncFromLastochka($type, $id, $correlationId, $action, $version)
+        );
+    }
+
+    /**
+     * @return array{status: string, action?: string, b24_id?: string, reason?: string}
+     */
+    private function doSyncFromLastochka(string $type, string $id, ?string $correlationId = null, ?string $action = null, ?int $version = null): array
     {
         $correlationId ??= Uuid::v4();
 
@@ -288,6 +438,24 @@ final class SyncEngine
      * @return array{status: string, action?: string, b24_id?: string, reason?: string}
      */
     public function syncFromLastochkaPayload(string $type, array $payload, ?string $correlationId = null, ?string $action = null, ?int $version = null): array
+    {
+        $id = $payload['id'] ?? ($payload['data']['id'] ?? null);
+
+        if (!is_string($id) && !is_int($id)) {
+            return $this->doSyncFromLastochkaPayload($type, $payload, $correlationId, $action, $version);
+        }
+
+        return $this->withEntityLock(
+            'lastochka:' . $type . ':' . (string) $id,
+            fn (): array => $this->doSyncFromLastochkaPayload($type, $payload, $correlationId, $action, $version)
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     * @return array{status: string, action?: string, b24_id?: string, reason?: string}
+     */
+    private function doSyncFromLastochkaPayload(string $type, array $payload, ?string $correlationId = null, ?string $action = null, ?int $version = null): array
     {
         $correlationId ??= Uuid::v4();
 
@@ -416,7 +584,9 @@ final class SyncEngine
     ): array {
         $existing = $this->mapper->toCanonical($type, $existingRaw, 'b24');
         $existing = $this->enrichLinks($type, $existing, 'b24');
-        $merged = $this->conflicts->resolve($type, $canonical, $existing, 'lastochka');
+        $resolution = $this->conflicts->resolveWithReport($type, $canonical, $existing, 'lastochka');
+        $merged = $resolution['data'];
+        $this->logConflicts($correlationId, $type, $b24Id, $lastochkaId, $resolution['conflicts'], 'lastochka');
         $fields = $this->mapper->fromCanonical($type, $merged, 'b24');
 
         $this->b24->update($type, $b24Id, $fields);
@@ -450,10 +620,40 @@ final class SyncEngine
         $fields = $this->mapper->fromCanonical($type, $canonical, 'b24');
         $fields = $this->ensureB24Fields($type, $fields, $canonical);
 
-        $b24Id = $this->b24->create($type, $fields);
+        try {
+            $b24Id = $this->b24->create($type, $fields);
+        } catch (RestException $e) {
+            if (!$e->isAmbiguous()) {
+                throw $e;
+            }
+
+            $this->logger->warning('Неоднозначный результат CREATE в Битрикс24, запускаем reconciliation', [
+                'entity_type' => $type,
+                'lastochka_id' => $lastochkaId,
+            ]);
+
+            $found = $this->findInB24($type, $canonical);
+
+            if ($found === null) {
+                throw new AmbiguousCreateException(
+                    "Неоднозначный результат создания {$type} в Битрикс24 (Lastochka ID {$lastochkaId}); "
+                    . 'сущность не найдена по стабильному идентификатору — требуется ручная проверка'
+                );
+            }
+
+            $b24Id = (string) ($found['ID'] ?? $found['id'] ?? '');
+        }
 
         if ($b24Id === '') {
-            throw new SyncException("Битрикс24 не вернул ID при создании {$type} (Lastochka ID {$lastochkaId})");
+            $found = $this->findInB24($type, $canonical);
+
+            if ($found === null) {
+                throw new AmbiguousCreateException(
+                    "Битрикс24 не вернул ID при создании {$type} (Lastochka ID {$lastochkaId})"
+                );
+            }
+
+            $b24Id = (string) ($found['ID'] ?? $found['id'] ?? '');
         }
 
         $sentHash = Schema::hash($type, $canonical);
@@ -472,6 +672,24 @@ final class SyncEngine
 
     public function pullB24(string $type, ?string $since = null, ?int $limit = null): int
     {
+        try {
+            return $this->withEntityLock(
+                'pull:b24:' . $type,
+                fn (): int => $this->doPullB24($type, $since, $limit)
+            );
+        } catch (SyncException $e) {
+            if ($this->isLockBusy($e)) {
+                $this->logger->warning('Pull уже выполняется другим процессом', ['entity_type' => $type, 'source' => 'b24']);
+
+                return 0;
+            }
+
+            throw $e;
+        }
+    }
+
+    private function doPullB24(string $type, ?string $since = null, ?int $limit = null): int
+    {
         if (!$this->enabled($type) || !$this->allowed($type, 'b24')) {
             return 0;
         }
@@ -483,18 +701,27 @@ final class SyncEngine
         }
 
         $cursorName = 'b24:' . $type;
-        $cursor = $since ?? $this->cursors->get($cursorName);
-
-        if ($cursor === null || $cursor === '') {
-            $cursor = DateWindow::initialSince((int) $this->config->get('sync.initial_lookback_days', 7));
-        }
-
-        $overlap = (int) $this->config->get('sync.pull_overlap_seconds', 120);
-        $effectiveSince = DateWindow::subtractSeconds($cursor, $overlap);
+        $cursor = CompositeCursor::parse($since ?? $this->cursors->get($cursorName));
+        $cursorDate = $cursor['date'] ?? DateWindow::initialSince((int) $this->config->get('sync.initial_lookback_days', 7));
+        $cursorId = $cursor['id'];
         $limit ??= (int) $this->config->get('sync.batch_size', 50);
 
-        $items = $this->b24->listChanged($type, $effectiveSince, $this->mapper->b24SelectFields($type), $limit);
-        $maxDate = $cursor;
+        // Одинаковые DATE_MODIFY разбираются по ID, поэтому перекрытие
+        // окна не требуется. Это также не даёт «застрять» на странице,
+        // целиком состоящей из уже обработанных записей.
+        $effectiveSince = $cursorDate;
+        $afterId = $cursorId;
+
+        $items = $this->b24->listChanged(
+            $type,
+            $effectiveSince,
+            $this->mapper->b24SelectFields($type),
+            $limit,
+            $afterId
+        );
+
+        $maxDate = $cursorDate;
+        $maxId = $cursorId;
         $count = 0;
 
         foreach ($items as $item) {
@@ -504,25 +731,66 @@ final class SyncEngine
                 continue;
             }
 
-            $this->jobs->push('b24.entity.sync', [
-                'entity_type' => $type,
-                'entity_id' => (string) $id,
-                'action' => 'pull',
-                'correlation_id' => Uuid::v4(),
-            ]);
+            $id = (string) $id;
+            $date = isset($item['DATE_MODIFY']) ? (string) $item['DATE_MODIFY'] : $cursorDate;
 
-            $maxDate = DateWindow::max($maxDate, isset($item['DATE_MODIFY']) ? (string) $item['DATE_MODIFY'] : null) ?? $maxDate;
+            // Если окно перекрытия шире курсора, пропускаем уже обработанное.
+            if ($cursorId !== null && $cursorId !== ''
+                && CompositeCursor::compare($date, $id, $cursorDate, $cursorId) <= 0
+            ) {
+                continue;
+            }
+
+            $dedupeKey = 'pull:b24:' . $type . ':' . $id . ':' . hash(
+                'sha256',
+                json_encode($item, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: ''
+            );
+
+            $this->jobs->pushUnique(
+                'b24.entity.sync',
+                [
+                    'entity_type' => $type,
+                    'entity_id' => $id,
+                    'action' => 'pull',
+                    'correlation_id' => Uuid::v4(),
+                ],
+                $dedupeKey
+            );
+
+            if (CompositeCursor::compare($date, $id, $maxDate, $maxId) > 0) {
+                $maxDate = $date;
+                $maxId = $id;
+            }
+
             $count++;
         }
 
         if ($count > 0) {
-            $this->cursors->set($cursorName, $maxDate);
+            $this->cursors->set($cursorName, CompositeCursor::encode($maxDate, $maxId));
         }
 
         return $count;
     }
 
     public function pullLastochka(string $type, ?string $cursor = null, ?int $limit = null): int
+    {
+        try {
+            return $this->withEntityLock(
+                'pull:lastochka:' . $type,
+                fn (): int => $this->doPullLastochka($type, $cursor, $limit)
+            );
+        } catch (SyncException $e) {
+            if ($this->isLockBusy($e)) {
+                $this->logger->warning('Pull уже выполняется другим процессом', ['entity_type' => $type, 'source' => 'lastochka']);
+
+                return 0;
+            }
+
+            throw $e;
+        }
+    }
+
+    private function doPullLastochka(string $type, ?string $cursor = null, ?int $limit = null): int
     {
         if (!$this->enabled($type) || !$this->allowed($type, 'lastochka')) {
             return 0;
@@ -544,14 +812,22 @@ final class SyncEngine
                 continue;
             }
 
-            $this->jobs->push('lastochka.entity.sync', [
-                'entity_type' => $type,
-                'entity_id' => (string) $id,
-                'action' => 'pull',
-                'correlation_id' => Uuid::v4(),
-            ]);
+            $updatedAt = isset($item['updated_at']) ? (string) $item['updated_at'] : '';
+            $version = isset($item['version']) && is_numeric($item['version']) ? (string) $item['version'] : '';
+            $dedupeKey = 'pull:lastochka:' . $type . ':' . (string) $id . ':' . $updatedAt . ':' . $version;
 
-            $maxUpdatedAt = DateWindow::max($maxUpdatedAt, isset($item['updated_at']) ? (string) $item['updated_at'] : null) ?? $maxUpdatedAt;
+            $this->jobs->pushUnique(
+                'lastochka.entity.sync',
+                [
+                    'entity_type' => $type,
+                    'entity_id' => (string) $id,
+                    'action' => 'pull',
+                    'correlation_id' => Uuid::v4(),
+                ],
+                $dedupeKey
+            );
+
+            $maxUpdatedAt = DateWindow::max($maxUpdatedAt, $updatedAt !== '' ? $updatedAt : null) ?? $maxUpdatedAt;
             $count++;
         }
 
@@ -769,6 +1045,25 @@ final class SyncEngine
         $fields = is_array($match['b24'] ?? null) ? $match['b24'] : [];
         $criteria = [];
 
+        // Стабильный маркер «эта сущность создана из Ласточки» позволяет
+        // найти её после потерянного ответа на CREATE.
+        if (!empty($canonical['lastochkaId'])) {
+            $marker = match ($type) {
+                EntityType::SHIPMENT => 'UF_CRM_LASTOCHKA_SHIPMENT_ID',
+                EntityType::COUNTERPARTY, EntityType::CONTACT => 'UF_CRM_LASTOCHKA_ID',
+                EntityType::PAYMENT => 'UF_CRM_LASTOCHKA_PAYMENT_ID',
+                default => null,
+            };
+
+            if ($marker !== null) {
+                $criteria[$marker] = (string) $canonical['lastochkaId'];
+            }
+        }
+
+        if ($type === EntityType::SHIPMENT && !empty($canonical['shipmentId'])) {
+            $criteria['UF_CRM_SHIPMENT_ID'] = (string) $canonical['shipmentId'];
+        }
+
         foreach ($fields as $field) {
             $canonicalField = $this->mapper->canonicalFieldFor($type, 'b24', (string) $field);
 
@@ -781,7 +1076,23 @@ final class SyncEngine
             return null;
         }
 
-        return $this->b24->findByFields($type, $criteria);
+        $found = $this->b24->findByFields($type, $criteria);
+
+        if ($found !== null) {
+            return $found;
+        }
+
+        // Если API не умеет AND по всем полям или часть полей пустая,
+        // пробуем стабильные маркеры по отдельности.
+        foreach ($criteria as $field => $value) {
+            $found = $this->b24->findByFields($type, [$field => $value]);
+
+            if ($found !== null) {
+                return $found;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -861,8 +1172,71 @@ final class SyncEngine
         return ['status' => 'skipped', 'reason' => $reason];
     }
 
+    /**
+     * @param list<array{field: string, incoming: mixed, existing: mixed, winner: string, reason: string}> $conflicts
+     */
+    private function logConflicts(
+        string $correlationId,
+        string $type,
+        ?string $b24Id,
+        ?string $lastochkaId,
+        array $conflicts,
+        string $source
+    ): void {
+        if ($conflicts === []) {
+            return;
+        }
+
+        foreach ($conflicts as $conflict) {
+            $this->logger->info('Конфликт поля при синхронизации', [
+                'entity_type' => $type,
+                'b24_id' => $b24Id,
+                'lastochka_id' => $lastochkaId,
+                'field' => $conflict['field'],
+                'winner' => $conflict['winner'],
+                'reason' => $conflict['reason'],
+            ]);
+
+            $this->conflictLog?->add(
+                $correlationId,
+                $type,
+                $b24Id,
+                $lastochkaId,
+                $conflict['field'],
+                $conflict['incoming'],
+                $conflict['existing'],
+                $conflict['winner'],
+                $conflict['reason'],
+                $source
+            );
+        }
+    }
+
+    private function isLockBusy(SyncException $e): bool
+    {
+        return str_contains($e->getMessage(), 'уже синхронизируется');
+    }
+
     private function idempotencyKey(string $direction, string $type, string $id, string $hash): string
     {
         return hash('sha256', implode(':', [$direction, $type, $id, $hash]));
+    }
+
+    /**
+     * Сохранение ответа идемпотентности не должно «валидить» уже успешную
+     * внешнюю операцию. Если запись не удалась, повторная обработка всё
+     * равно восстановит связь через карту ID / reconciliation.
+     *
+     * @param array<string, mixed> $response
+     */
+    private function safeIdempotencyPut(string $key, array $response): void
+    {
+        try {
+            $this->idempotency->put($key, $response);
+        } catch (\Throwable $e) {
+            $this->logger->warning('Не удалось сохранить ответ идемпотентности', [
+                'error' => $e->getMessage(),
+            ]);
+        }
     }
 }
