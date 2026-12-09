@@ -75,6 +75,8 @@ return [
         'deal_category_id' => Env::get('B24_DEAL_CATEGORY_ID', ''),
         // Пауза между запросами к REST: облако ограничивает ~2 запроса/сек.
         'min_interval_ms' => Env::int('B24_MIN_INTERVAL_MS', 550),
+        // Таймаут одного HTTP-запроса к REST Битрикс24.
+        'timeout' => Env::int('B24_TIMEOUT', 30),
     ],
 
     'lastochka' => [

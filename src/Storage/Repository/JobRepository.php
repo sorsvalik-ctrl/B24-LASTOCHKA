@@ -210,7 +210,7 @@ final class JobRepository
 
     /**
      * Продлевает lease. Возвращает false, если задача уже не принадлежит
-     * этому воркеру/токену или lease успел истечь.
+     * этому воркеру/токену, lease истёк или locked_until отсутствует.
      */
     public function heartbeat(
         int $id,
@@ -223,7 +223,7 @@ final class JobRepository
         $sql = 'UPDATE jobs
              SET heartbeat_at = :heartbeat_at, locked_until = :locked_until, updated_at = :updated_at
              WHERE id = :id AND status = :status AND locked_by = :locked_by
-               AND (locked_until IS NULL OR locked_until >= :now)';
+               AND locked_until IS NOT NULL AND locked_until >= :now';
         $params = [
             'heartbeat_at' => $now,
             'locked_until' => Clock::plusSeconds(max(1, $leaseSeconds)),
@@ -332,19 +332,25 @@ final class JobRepository
         $now = Clock::now();
         $sql = 'UPDATE jobs SET status = :status, finished_at = :finished_at, updated_at = :updated_at,
                  locked_until = NULL, heartbeat_at = NULL, lease_token = NULL, last_error = NULL
-             WHERE id = :id';
-        $params = ['status' => 'done', 'finished_at' => $now, 'updated_at' => $now, 'id' => $id];
+             WHERE id = :id AND status = :running
+               AND locked_until IS NOT NULL AND locked_until >= :now';
+        $params = [
+            'status' => 'done',
+            'finished_at' => $now,
+            'updated_at' => $now,
+            'id' => $id,
+            'running' => 'running',
+            'now' => $now,
+        ];
 
         if ($workerId !== null) {
-            $sql .= ' AND status = :running AND locked_by = :locked_by';
-            $params['running'] = 'running';
+            $sql .= ' AND locked_by = :locked_by';
             $params['locked_by'] = $workerId;
         }
 
         if ($leaseToken !== null) {
-            $sql .= ' AND lease_token = :lease_token AND (locked_until IS NULL OR locked_until >= :now)';
+            $sql .= ' AND lease_token = :lease_token';
             $params['lease_token'] = $leaseToken;
-            $params['now'] = $now;
         }
 
         return $this->db->execute($sql, $params)->rowCount() > 0;
@@ -389,7 +395,7 @@ final class JobRepository
         // reclaimExpired() задача ещё имеет status=running, но старый воркер
         // уже не вправе менять её состояние.
         $guard = 'id = :id AND status = :status AND attempts = :attempts
-                  AND (locked_until IS NULL OR locked_until >= :now)';
+                  AND locked_until IS NOT NULL AND locked_until >= :now';
         $guardParams = [
             'id' => $id,
             'status' => 'running',
@@ -458,7 +464,7 @@ final class JobRepository
                  locked_by = NULL, locked_at = NULL, locked_until = NULL,
                  heartbeat_at = NULL, lease_token = NULL, last_error = :error
              WHERE id = :id AND status = :running
-               AND (locked_until IS NULL OR locked_until >= :now)';
+               AND locked_until IS NOT NULL AND locked_until >= :now';
         $params = [
             'status' => 'dead',
             'finished_at' => $now,

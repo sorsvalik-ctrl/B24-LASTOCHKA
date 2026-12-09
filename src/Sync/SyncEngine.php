@@ -65,9 +65,7 @@ final class SyncEngine
         }
 
         $owner = (gethostname() ?: 'host') . ':' . getmypid() . ':' . bin2hex(random_bytes(4));
-        // Не даём настроить TTL меньше одного HTTP-таймаута: иначе блокировка
-        // могла бы истечь прямо во время внешнего вызова.
-        $ttl = max(60, (int) $this->config->get('sync.lock_ttl_seconds', 600));
+        $ttl = $this->lockTtlSeconds();
 
         if (!$this->locks->acquire($name, $owner, $ttl)) {
             throw new SyncException('Сущность уже синхронизируется другим процессом: ' . $name);
@@ -103,6 +101,29 @@ final class SyncEngine
     }
 
     /**
+     * TTL блокировки должен переживать один самый долгий внешний запрос:
+     * бюджет повторов HttpClient плюс финальный таймаут. Иначе другой процесс
+     * успеет захватить блокировку, пока первый ещё ждёт ответ API.
+     */
+    private function lockTtlSeconds(): int
+    {
+        $configured = max(1, (int) $this->config->get('sync.lock_ttl_seconds', 600));
+        $retryBudget = max(1, (int) $this->config->get('http.max_retry_seconds', 60));
+        $requestTimeout = max(
+            1,
+            (int) $this->config->get('http.timeout', 20),
+            (int) $this->config->get('http.connect_timeout', 10),
+            (int) $this->config->get('lastochka.timeout', 20),
+            (int) $this->config->get('b24.timeout', 30)
+        );
+
+        // 30 секунд запаса на доставку ответа, обработку и renew().
+        $safeMinimum = $retryBudget + $requestTimeout + 30;
+
+        return max(60, $configured, $safeMinimum);
+    }
+
+    /**
      * Каноническое имя блокировки: B24 ID, если он известен, иначе Lastochka
      * ID. Для события «Ласточки» B24 ID берётся из карты ID или external_id,
      * поэтому встречные синхронизации одной сущности используют одну запись
@@ -113,7 +134,10 @@ final class SyncEngine
         $b24Id = $b24Id !== null && $b24Id !== '' ? $b24Id : null;
         $lastochkaId = $lastochkaId !== null && $lastochkaId !== '' ? $lastochkaId : null;
 
-        if ($b24Id === null && $lastochkaId !== null) {
+        if ($lastochkaId !== null) {
+            // Карта ID — авторитетный источник связи. Если payload содержит
+            // устаревший external_id, встречная синхронизация всё равно
+            // должна взять ту же блокировку.
             $map = $this->map->findByLastochka($type, $lastochkaId);
 
             if ($map !== null && !empty($map['b24_id'])) {
@@ -329,6 +353,8 @@ final class SyncEngine
 
                 $lastochkaId = null;
             }
+
+            $this->renewLock($touch);
         }
 
         if ($lastochkaId === null || $lastochkaId === '') {
@@ -368,6 +394,7 @@ final class SyncEngine
             } else {
                 $this->renewLock($touch);
                 $result = $this->lastochka->update($resource, $lastochkaId, $payload, $idempotencyKey);
+                $this->renewLock($touch);
                 $this->safeIdempotencyPut($idempotencyKey, $result);
             }
 
@@ -390,6 +417,7 @@ final class SyncEngine
                 try {
                     $this->renewLock($touch);
                     $result = $this->lastochka->create($resource, $payload, $idempotencyKey);
+                    $this->renewLock($touch);
                     $this->safeIdempotencyPut($idempotencyKey, $result);
                 } catch (ApiException $e) {
                     if (!$e->isAmbiguous()) {
@@ -502,6 +530,16 @@ final class SyncEngine
      */
     public function syncFromLastochkaPayload(string $type, array $payload, ?string $correlationId = null, ?string $action = null, ?int $version = null): array
     {
+        // Для выключенного направления/платежей/удалений не нужно ни читать
+        // payload в каноническую модель, ни брать блокировку.
+        if (!$this->enabled($type)
+            || !$this->allowed($type, 'lastochka')
+            || $type === EntityType::PAYMENT
+            || $action === 'delete'
+        ) {
+            return $this->doSyncFromLastochkaPayload($type, $payload, $correlationId, $action, $version);
+        }
+
         $id = $payload['id'] ?? ($payload['data']['id'] ?? null);
 
         if (!is_string($id) && !is_int($id)) {
@@ -620,6 +658,7 @@ final class SyncEngine
         if (is_string($b24Id) && $b24Id !== '') {
             $this->renewLock($touch);
             $existingRaw = $this->b24->fetch($type, $b24Id);
+            $this->renewLock($touch);
         }
 
         if ($existingRaw === null) {
@@ -814,6 +853,7 @@ final class SyncEngine
             $limit,
             $afterId
         );
+        $this->renewLock($touch);
 
         $maxDate = $cursorDate;
         $maxId = $cursorId;
@@ -901,6 +941,7 @@ final class SyncEngine
         $resource = $this->mapper->resource($type, 'lastochka');
         $this->renewLock($touch);
         $result = $this->lastochka->changes($resource, $cursor, $limit);
+        $this->renewLock($touch);
         $count = 0;
         $maxUpdatedAt = $cursor;
 

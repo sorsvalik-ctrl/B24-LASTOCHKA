@@ -386,18 +386,23 @@ final class EventRepository
         $limit = max(1, $limit);
         $dedupe = $this->dedupeConcatSql();
 
+        // Агрегируем все задачи события. JOIN по event_id OR dedupe_key может
+        // дать несколько строк на событие, поэтому статус определяется не
+        // порядком JOIN, а явными правилами ниже.
         $rows = $this->db->fetchAll(
-            'SELECT e.id, j.status AS job_status
+            'SELECT e.id, e.event_key,
+                    COUNT(j.id) AS job_count,
+                    SUM(CASE WHEN j.status = \'done\' THEN 1 ELSE 0 END) AS done_count,
+                    SUM(CASE WHEN j.status = \'dead\' THEN 1 ELSE 0 END) AS dead_count,
+                    SUM(CASE WHEN j.status NOT IN (\'done\', \'dead\') THEN 1 ELSE 0 END) AS active_count
              FROM events e
              JOIN jobs j ON j.event_id = e.id OR j.dedupe_key = ' . $dedupe . '
              WHERE e.status IN (:new_status, :queued_status)
-               AND j.status IN (:done, :dead)
+             GROUP BY e.id, e.event_key
              ORDER BY e.id ASC LIMIT ' . $limit,
             [
                 'new_status' => 'new',
                 'queued_status' => 'queued',
-                'done' => 'done',
-                'dead' => 'dead',
             ]
         );
 
@@ -406,45 +411,98 @@ final class EventRepository
 
         foreach ($rows as $row) {
             $eventId = (int) $row['id'];
-            $jobStatus = (string) $row['job_status'];
+            $eventKey = (string) $row['event_key'];
+            $dedupeKey = 'event:' . $eventKey;
+            $doneCount = (int) $row['done_count'];
+            $deadCount = (int) $row['dead_count'];
+            $activeCount = (int) $row['active_count'];
 
-            if ($jobStatus === 'done') {
+            // Пока есть pending/running задача, событие не терминально.
+            if ($activeCount > 0) {
+                continue;
+            }
+
+            if ($deadCount > 0) {
+                $statement = $this->db->execute(
+                    'UPDATE events
+                     SET status = :status, processed_at = :processed_at, error = :error
+                     WHERE id = :id AND status IN (:new_status, :queued_status)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM jobs j
+                           WHERE (j.event_id = :active_event_id OR j.dedupe_key = :active_dedupe_key)
+                             AND j.status NOT IN (:done_status_active, :dead_status_active)
+                       )
+                       AND EXISTS (
+                           SELECT 1 FROM jobs j
+                           WHERE (j.event_id = :dead_event_id OR j.dedupe_key = :dead_dedupe_key)
+                             AND j.status = :dead_status_exists
+                       )',
+                    [
+                        'status' => 'failed',
+                        'processed_at' => Clock::now(),
+                        'error' => 'job is dead',
+                        'id' => $eventId,
+                        'new_status' => 'new',
+                        'queued_status' => 'queued',
+                        'active_event_id' => $eventId,
+                        'active_dedupe_key' => $dedupeKey,
+                        'done_status_active' => 'done',
+                        'dead_status_active' => 'dead',
+                        'dead_event_id' => $eventId,
+                        'dead_dedupe_key' => $dedupeKey,
+                        'dead_status_exists' => 'dead',
+                    ]
+                );
+
+                if ($statement->rowCount() > 0) {
+                    $failed++;
+                }
+
+                continue;
+            }
+
+            if ($doneCount > 0) {
                 $statement = $this->db->execute(
                     'UPDATE events
                      SET status = :status, processed_at = :processed_at, error = NULL
-                     WHERE id = :id AND status IN (:new_status, :queued_status)',
+                     WHERE id = :id AND status IN (:new_status, :queued_status)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM jobs j
+                           WHERE (j.event_id = :active_event_id OR j.dedupe_key = :active_dedupe_key)
+                             AND j.status NOT IN (:done_status_active, :dead_status_active)
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM jobs j
+                           WHERE (j.event_id = :dead_event_id OR j.dedupe_key = :dead_dedupe_key)
+                             AND j.status = :dead_status_exists
+                       )
+                       AND EXISTS (
+                           SELECT 1 FROM jobs j
+                           WHERE (j.event_id = :done_event_id OR j.dedupe_key = :done_dedupe_key)
+                             AND j.status = :done_status_exists
+                       )',
                     [
                         'status' => 'processed',
                         'processed_at' => Clock::now(),
                         'id' => $eventId,
                         'new_status' => 'new',
                         'queued_status' => 'queued',
+                        'active_event_id' => $eventId,
+                        'active_dedupe_key' => $dedupeKey,
+                        'done_status_active' => 'done',
+                        'dead_status_active' => 'dead',
+                        'dead_event_id' => $eventId,
+                        'dead_dedupe_key' => $dedupeKey,
+                        'dead_status_exists' => 'dead',
+                        'done_event_id' => $eventId,
+                        'done_dedupe_key' => $dedupeKey,
+                        'done_status_exists' => 'done',
                     ]
                 );
 
                 if ($statement->rowCount() > 0) {
                     $processed++;
                 }
-
-                continue;
-            }
-
-            $statement = $this->db->execute(
-                'UPDATE events
-                 SET status = :status, processed_at = :processed_at, error = :error
-                 WHERE id = :id AND status IN (:new_status, :queued_status)',
-                [
-                    'status' => 'failed',
-                    'processed_at' => Clock::now(),
-                    'error' => 'job is dead',
-                    'id' => $eventId,
-                    'new_status' => 'new',
-                    'queued_status' => 'queued',
-                ]
-            );
-
-            if ($statement->rowCount() > 0) {
-                $failed++;
             }
         }
 

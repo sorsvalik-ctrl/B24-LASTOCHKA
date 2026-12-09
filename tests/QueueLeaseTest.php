@@ -140,6 +140,173 @@ test('Очередь: kill не меняет задачу после истеч�
     TestCase::assertNull($row['last_error']);
 });
 
+test('Очередь: NULL locked_until не продлевается heartbeat', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('test.job', []);
+    $job = $jobs->reserve('default', 'worker-1', 60);
+    TestCase::assertNotNull($job);
+
+    $db->execute('UPDATE jobs SET locked_until = NULL WHERE id = :id', ['id' => $id]);
+    $before = $db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
+
+    TestCase::assertFalse($jobs->heartbeat($id, 'worker-1', 60, (string) $job['lease_token']));
+
+    $after = $db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
+    TestCase::assertSame($before['status'], $after['status']);
+    TestCase::assertSame($before['heartbeat_at'], $after['heartbeat_at']);
+    TestCase::assertNull($after['locked_until']);
+});
+
+test('Очередь: NULL locked_until не завершает задачу', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('test.job', []);
+    $job = $jobs->reserve('default', 'worker-1', 60);
+    TestCase::assertNotNull($job);
+
+    $db->execute('UPDATE jobs SET locked_until = NULL WHERE id = :id', ['id' => $id]);
+
+    TestCase::assertFalse($jobs->complete($id, 'worker-1', (string) $job['lease_token']));
+
+    $row = $db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
+    TestCase::assertSame('running', $row['status']);
+    TestCase::assertNull($row['locked_until']);
+    TestCase::assertNull($row['finished_at']);
+});
+
+test('Очередь: NULL locked_until не переводит задачу в pending через fail', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('test.job', []);
+    $job = $jobs->reserve('default', 'worker-1', 60);
+    TestCase::assertNotNull($job);
+
+    $db->execute('UPDATE jobs SET locked_until = NULL WHERE id = :id', ['id' => $id]);
+
+    TestCase::assertSame(
+        'stale',
+        $jobs->fail($id, 'поздняя ошибка', null, 'worker-1', (string) $job['lease_token'])
+    );
+
+    $row = $db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
+    TestCase::assertSame('running', $row['status']);
+    TestCase::assertNull($row['locked_until']);
+    TestCase::assertNull($row['last_error']);
+});
+
+test('Очередь: NULL locked_until не переводит задачу в dead через kill', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('test.job', []);
+    $job = $jobs->reserve('default', 'worker-1', 60);
+    TestCase::assertNotNull($job);
+
+    $db->execute('UPDATE jobs SET locked_until = NULL WHERE id = :id', ['id' => $id]);
+
+    TestCase::assertFalse(
+        $jobs->kill($id, 'неоднозначный CREATE', 'worker-1', (string) $job['lease_token'])
+    );
+
+    $row = $db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
+    TestCase::assertSame('running', $row['status']);
+    TestCase::assertNull($row['locked_until']);
+    TestCase::assertNull($row['last_error']);
+});
+
+test('Очередь: kill с действующим lease переводит задачу в dead', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('test.job', []);
+    $job = $jobs->reserve('default', 'worker-1', 60);
+    TestCase::assertNotNull($job);
+
+    TestCase::assertTrue($jobs->kill($id, 'DLQ', 'worker-1', (string) $job['lease_token']));
+
+    $row = $db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
+    TestCase::assertSame('dead', $row['status']);
+    TestCase::assertSame('DLQ', $row['last_error']);
+    TestCase::assertNull($row['locked_by']);
+    TestCase::assertNull($row['lease_token']);
+});
+
+test('Очередь: kill отклоняется для чужого worker_id и lease_token', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('test.job', []);
+    $job = $jobs->reserve('default', 'worker-1', 60);
+    TestCase::assertNotNull($job);
+
+    TestCase::assertFalse($jobs->kill($id, 'DLQ', 'worker-2', (string) $job['lease_token']));
+    TestCase::assertFalse($jobs->kill($id, 'DLQ', 'worker-1', 'wrong-token'));
+
+    $row = $db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
+    TestCase::assertSame('running', $row['status']);
+    TestCase::assertSame('worker-1', $row['locked_by']);
+    TestCase::assertSame((string) $job['lease_token'], $row['lease_token']);
+});
+
+test('Очередь: complete отклоняется для чужого worker_id и lease_token', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('test.job', []);
+    $job = $jobs->reserve('default', 'worker-1', 60);
+    TestCase::assertNotNull($job);
+
+    TestCase::assertFalse($jobs->complete($id, 'worker-2', (string) $job['lease_token']));
+    TestCase::assertFalse($jobs->complete($id, 'worker-1', 'wrong-token'));
+
+    $row = $db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
+    TestCase::assertSame('running', $row['status']);
+    TestCase::assertSame('worker-1', $row['locked_by']);
+    TestCase::assertSame((string) $job['lease_token'], $row['lease_token']);
+});
+
+test('Очередь: fail отклоняется для чужого worker_id и lease_token', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('test.job', []);
+    $job = $jobs->reserve('default', 'worker-1', 60);
+    TestCase::assertNotNull($job);
+
+    TestCase::assertSame(
+        'stale',
+        $jobs->fail($id, 'ошибка', null, 'worker-2', (string) $job['lease_token'])
+    );
+    TestCase::assertSame(
+        'stale',
+        $jobs->fail($id, 'ошибка', null, 'worker-1', 'wrong-token')
+    );
+
+    $row = $db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
+    TestCase::assertSame('running', $row['status']);
+    TestCase::assertSame('worker-1', $row['locked_by']);
+    TestCase::assertSame((string) $job['lease_token'], $row['lease_token']);
+});
+
+test('Очередь: heartbeat отклоняется для чужого worker_id', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('test.job', []);
+    $job = $jobs->reserve('default', 'worker-1', 60);
+    TestCase::assertNotNull($job);
+
+    TestCase::assertFalse($jobs->heartbeat($id, 'worker-2', 60, (string) $job['lease_token']));
+
+    $row = $db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
+    TestCase::assertSame('worker-1', $row['locked_by']);
+    TestCase::assertSame((string) $job['lease_token'], $row['lease_token']);
+});
+
 test('Воркер восстанавливает зависшую задачу с истёкшим lease', static function (): void {
     [$engine, $b24, , $db] = makeSyncEngine();
     $b24->seed('counterparty', '101', b24Company());

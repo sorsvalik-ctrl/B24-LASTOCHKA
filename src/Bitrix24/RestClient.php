@@ -26,7 +26,8 @@ final class RestClient
         private readonly HttpClient $http,
         private readonly Logger $logger,
         private readonly float $minIntervalSeconds = 0.55,
-        private readonly ?RateLimiter $rateLimiter = null
+        private readonly ?RateLimiter $rateLimiter = null,
+        private readonly int $timeoutSeconds = 30
     ) {
     }
 
@@ -45,7 +46,7 @@ final class RestClient
             try {
                 $response = $this->http->request('POST', $url, [
                     'json' => $params === [] ? new \stdClass() : $params,
-                    'timeout' => 30,
+                    'timeout' => max(1, $this->timeoutSeconds),
                     // REST Битрикс24 всегда POST, поэтому тип операции
                     // определяется именем метода, а не HTTP-глаголом.
                     'retry_mode' => $this->isReadOnlyMethod($method) ? 'safe' : 'none',

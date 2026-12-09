@@ -162,7 +162,8 @@ final class App
             $this->http(),
             $this->logger(),
             ((int) $this->config()->get('b24.min_interval_ms', 550)) / 1000,
-            new RateLimiter($this->db())
+            new RateLimiter($this->db()),
+            (int) $this->config()->get('b24.timeout', 30)
         );
 
         return $this->restClient;
