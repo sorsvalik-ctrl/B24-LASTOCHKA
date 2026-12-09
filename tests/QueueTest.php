@@ -1,0 +1,85 @@
+<?php
+
+declare(strict_types=1);
+
+use Firmova\LastochkaB24\Storage\Repository\EventRepository;
+use Firmova\LastochkaB24\Storage\Repository\IdempotencyRepository;
+use Firmova\LastochkaB24\Storage\Repository\JobRepository;
+use Firmova\LastochkaB24\Support\Clock;
+
+test('Очередь: постановка, захват и завершение задачи', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('b24.entity.sync', ['entity_type' => 'counterparty', 'entity_id' => '101']);
+    $job = $jobs->reserve();
+
+    TestCase::assertNotNull($job);
+    TestCase::assertSame($id, (int) $job['id']);
+    TestCase::assertSame(1, (int) $job['attempts']);
+    TestCase::assertSame('counterparty', $job['payload_decoded']['entity_type']);
+    TestCase::assertNull($jobs->reserve(), 'Вторая задача не должна захватываться');
+
+    $jobs->complete($id);
+    TestCase::assertSame(1, $jobs->stats()['done']);
+});
+
+test('Очередь: повтор с задержкой и переход в dead', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('b24.entity.sync', ['entity_type' => 'shipment', 'entity_id' => '1'], null, 2);
+    $job = $jobs->reserve();
+    TestCase::assertNotNull($job);
+
+    $status = $jobs->fail($id, 'временная ошибка');
+    TestCase::assertSame('pending', $status);
+
+    $row = $db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
+    TestCase::assertNotNull($row);
+    TestCase::assertSame('pending', $row['status']);
+    TestCase::assertTrue($row['available_at'] > Clock::now(), 'Задача должна быть отложена');
+
+    $db->execute('UPDATE jobs SET available_at = :now WHERE id = :id', ['now' => Clock::now(), 'id' => $id]);
+    $job = $jobs->reserve();
+    TestCase::assertNotNull($job);
+    TestCase::assertSame(2, (int) $job['attempts']);
+
+    $status = $jobs->fail($id, 'постоянная ошибка');
+    TestCase::assertSame('dead', $status);
+});
+
+test('Очередь: повтор dead-задачи', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('b24.entity.sync', ['entity_type' => 'shipment', 'entity_id' => '1'], null, 1);
+    $jobs->reserve();
+    $jobs->fail($id, 'ошибка');
+    TestCase::assertSame(1, $jobs->stats()['dead']);
+
+    $jobs->retry($id);
+    TestCase::assertSame(1, $jobs->stats()['pending']);
+});
+
+test('События: дубликаты отбрасываются по event_key', static function (): void {
+    $db = freshTestDb();
+    $events = new EventRepository($db);
+
+    $first = $events->store('b24', 'b24:ONCRMDEALUPDATE:shipment:1:123', 'ONCRMDEALUPDATE', 'shipment', '1', ['a' => 1]);
+    $second = $events->store('b24', 'b24:ONCRMDEALUPDATE:shipment:1:123', 'ONCRMDEALUPDATE', 'shipment', '1', ['a' => 1]);
+
+    TestCase::assertNotNull($first);
+    TestCase::assertNull($second);
+    TestCase::assertSame(1, $events->stats()['new']);
+});
+
+test('Идемпотентность: повторный ответ не перезаписывается', static function (): void {
+    $db = freshTestDb();
+    $repo = new IdempotencyRepository($db);
+
+    $repo->put('key-1', ['id' => 'first']);
+    $repo->put('key-1', ['id' => 'second']);
+
+    TestCase::assertSame(['id' => 'first'], $repo->get('key-1'));
+});

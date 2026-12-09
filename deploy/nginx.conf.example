@@ -1,0 +1,29 @@
+server {
+    listen 80;
+    server_name integration.example.ru;
+
+    root /opt/lastochka-b24/public;
+    index index.php;
+
+    client_max_body_size 10m;
+
+    location / {
+        try_files $uri /index.php$is_args$args;
+    }
+
+    location ~ \.php$ {
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_pass unix:/run/php/php8.3-fpm.sock;
+        fastcgi_read_timeout 30s;
+    }
+
+    location ~ /\.(env|git) {
+        deny all;
+    }
+
+    # HTTPS: добавьте сертификаты заказчика или certbot.
+    # listen 443 ssl http2;
+    # ssl_certificate     /etc/letsencrypt/live/integration.example.ru/fullchain.pem;
+    # ssl_certificate_key /etc/letsencrypt/live/integration.example.ru/privkey.pem;
+}

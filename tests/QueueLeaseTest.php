@@ -1,0 +1,123 @@
+<?php
+
+declare(strict_types=1);
+
+use Firmova\LastochkaB24\Queue\Worker;
+use Firmova\LastochkaB24\Storage\Repository\IdempotencyRepository;
+use Firmova\LastochkaB24\Storage\Repository\JobRepository;
+use Firmova\LastochkaB24\Support\Clock;
+use Firmova\LastochkaB24\Support\Config;
+use Firmova\LastochkaB24\Support\Logger;
+
+test('Очередь: reserve ставит lease и worker_id', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('test.job', []);
+    $job = $jobs->reserve('default', 'worker-1', 60);
+
+    TestCase::assertNotNull($job);
+    TestCase::assertSame($id, (int) $job['id']);
+    TestCase::assertSame('worker-1', $job['locked_by']);
+    TestCase::assertNotNull($job['locked_until']);
+    TestCase::assertNotNull($job['heartbeat_at']);
+    TestCase::assertNull($jobs->reserve('default', 'worker-2', 60));
+});
+
+test('Очередь: просроченный lease возвращает задачу в pending', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('test.job', []);
+    $jobs->reserve('default', 'worker-1', 60);
+
+    $db->execute(
+        'UPDATE jobs SET locked_until = :past WHERE id = :id',
+        ['past' => Clock::plusSeconds(-10), 'id' => $id]
+    );
+
+    $result = $jobs->reclaimExpired();
+
+    TestCase::assertSame(1, $result['requeued']);
+    TestCase::assertSame(0, $result['dead']);
+
+    $row = $db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
+    TestCase::assertSame('pending', $row['status']);
+    TestCase::assertNull($row['locked_by']);
+    TestCase::assertNull($row['locked_until']);
+});
+
+test('Очередь: просроченный lease при исчерпании попыток уходит в dead', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('test.job', [], null, 1);
+    $jobs->reserve('default', 'worker-1', 60);
+
+    $db->execute(
+        'UPDATE jobs SET locked_until = :past WHERE id = :id',
+        ['past' => Clock::plusSeconds(-10), 'id' => $id]
+    );
+
+    $result = $jobs->reclaimExpired();
+
+    TestCase::assertSame(0, $result['requeued']);
+    TestCase::assertSame(1, $result['dead']);
+
+    $row = $db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
+    TestCase::assertSame('dead', $row['status']);
+    TestCase::assertSame('lease expired', $row['last_error']);
+});
+
+test('Очередь: старый воркер не может завершить перехваченную задачу', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('test.job', []);
+    $jobs->reserve('default', 'worker-1', 60);
+
+    $db->execute(
+        'UPDATE jobs SET locked_until = :past WHERE id = :id',
+        ['past' => Clock::plusSeconds(-10), 'id' => $id]
+    );
+
+    $jobs->reclaimExpired();
+
+    TestCase::assertFalse($jobs->complete($id, 'worker-1'));
+    TestCase::assertSame('stale', $jobs->fail($id, 'поздняя ошибка', null, 'worker-1'));
+
+    $row = $db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
+    TestCase::assertSame('pending', $row['status']);
+});
+
+test('Воркер восстанавливает зависшую задачу с истёкшим lease', static function (): void {
+    [$engine, $b24, , $db] = makeSyncEngine();
+    $b24->seed('counterparty', '101', b24Company());
+
+    $jobs = new JobRepository($db);
+    $id = $jobs->push('b24.entity.sync', [
+        'entity_type' => 'counterparty',
+        'entity_id' => '101',
+        'action' => 'add',
+        'correlation_id' => 'lease-test',
+    ]);
+
+    $jobs->reserve('default', 'dead-worker', 60);
+    $db->execute(
+        'UPDATE jobs SET locked_until = :past WHERE id = :id',
+        ['past' => Clock::plusSeconds(-10), 'id' => $id]
+    );
+
+    $worker = new Worker(
+        $jobs,
+        new IdempotencyRepository($db),
+        $engine,
+        new Config(['sync' => ['retention_days' => 14], 'queue' => ['lease_seconds' => 900]]),
+        new Logger('test', null, 'error')
+    );
+
+    $stats = $worker->runOnce(1);
+
+    TestCase::assertSame(1, $stats['done']);
+    TestCase::assertSame('done', $db->fetch('SELECT status FROM jobs WHERE id = :id', ['id' => $id])['status']);
+});

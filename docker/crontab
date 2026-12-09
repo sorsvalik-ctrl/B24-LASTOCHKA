@@ -1,0 +1,3 @@
+* * * * * cd /app && php bin/cron.php >> var/logs/cron.log 2>&1
+*/5 * * * * cd /app && php bin/console.php sync:pull all >> var/logs/pull.log 2>&1
+0 3 * * * cd /app && php bin/console.php queue:purge --days=14 >> var/logs/purge.log 2>&1

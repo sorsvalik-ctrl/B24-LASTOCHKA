@@ -1,0 +1,505 @@
+openapi: 3.1.0
+info:
+  title: API «Ласточки» — контракт под интеграцию с Битрикс24
+  version: 0.2.0
+  description: |
+    Минимальный контракт под согласованный список данных:
+    отправки, клиенты (компании), контакты.
+    Пути и имена полей можно менять — маппинг настраивается в config/mapping.php.
+
+    Отправки передаются событиями из «Ласточки»; для интеграции достаточно
+    GET и вебхуков. Клиенты могут создаваться и обновляться из Битрикс24.
+    В событиях и ответах желательны `event_id` и монотонный `version`.
+
+servers:
+  - url: https://api.lastochka.example
+    description: Production
+  - url: https://sandbox-api.lastochka.example
+    description: Sandbox
+
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      summary: Проверка доступности
+      security: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+
+  /counterparties:
+    get:
+      summary: Список клиентов (компаний)
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/UpdatedSince'
+        - name: external_id
+          in: query
+          schema: { type: string }
+        - name: inn
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: Список
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CounterpartyList'
+    post:
+      summary: Создать клиента
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CounterpartyInput'
+      responses:
+        '201':
+          description: Создан
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Counterparty'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /counterparties/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      summary: Получить клиента
+      responses:
+        '200':
+          description: Клиент
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Counterparty'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      summary: Обновить клиента
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CounterpartyInput'
+      responses:
+        '200':
+          description: Обновлён
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Counterparty'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /contacts:
+    get:
+      summary: Список контактов
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/UpdatedSince'
+        - name: external_id
+          in: query
+          schema: { type: string }
+        - name: email
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: Список
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContactList'
+    post:
+      summary: Создать контакт
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ContactInput'
+      responses:
+        '201':
+          description: Создан
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Contact'
+
+  /contacts/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      summary: Получить контакт
+      responses:
+        '200':
+          description: Контакт
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Contact'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      summary: Обновить контакт
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ContactInput'
+      responses:
+        '200':
+          description: Обновлён
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Contact'
+
+  /shipments:
+    get:
+      summary: Список отправок
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/UpdatedSince'
+        - name: external_id
+          in: query
+          schema: { type: string }
+        - name: shipment_id
+          in: query
+          schema: { type: string }
+        - name: number
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: Список
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShipmentList'
+    post:
+      summary: Создать отправку
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShipmentInput'
+      responses:
+        '201':
+          description: Создана
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Shipment'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /shipments/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      summary: Получить отправку
+      responses:
+        '200':
+          description: Отправка
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Shipment'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      summary: Обновить отправку
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShipmentInput'
+      responses:
+        '200':
+          description: Обновлена
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Shipment'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /changes:
+    get:
+      summary: Журнал изменений
+      parameters:
+        - name: resource
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [counterparties, contacts, shipments]
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Изменения
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        updated_at: { type: string, format: date-time }
+                  next:
+                    type: string
+                    nullable: true
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    apiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+    Cursor:
+      name: cursor
+      in: query
+      schema: { type: string }
+    UpdatedSince:
+      name: updated_since
+      in: query
+      schema: { type: string, format: date-time }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      schema: { type: string }
+
+  responses:
+    NotFound:
+      description: Не найдено
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    ValidationError:
+      description: Ошибка валидации
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string, example: VALIDATION_ERROR }
+            message: { type: string }
+            details: { type: object, additionalProperties: true }
+
+    Counterparty:
+      type: object
+      properties:
+        id: { type: string }
+        external_id: { type: string, description: ID компании Битрикс24 }
+        name: { type: string }
+        status: { type: string, description: Статус клиента }
+        inn: { type: string }
+        kpp: { type: string }
+        contract: { type: string }
+        address: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        version: { type: integer, description: Монотонная версия для отбрасывания запоздавших событий }
+        deleted: { type: boolean }
+
+    CounterpartyInput:
+      type: object
+      required: [name]
+      properties:
+        external_id: { type: string }
+        name: { type: string }
+        status: { type: string }
+        inn: { type: string }
+        kpp: { type: string }
+        contract: { type: string }
+        address: { type: string }
+
+    CounterpartyList:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Counterparty'
+        next: { type: string, nullable: true }
+
+    Contact:
+      type: object
+      properties:
+        id: { type: string }
+        external_id: { type: string }
+        last_name: { type: string }
+        first_name: { type: string }
+        middle_name: { type: string }
+        position: { type: string }
+        phone: { type: string, example: '+375291234567' }
+        email: { type: string }
+        company_id: { type: string }
+        company_external_id: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        version: { type: integer, description: Монотонная версия для отбрасывания запоздавших событий }
+
+    ContactInput:
+      type: object
+      properties:
+        external_id: { type: string }
+        last_name: { type: string }
+        first_name: { type: string }
+        middle_name: { type: string }
+        position: { type: string }
+        phone: { type: string }
+        email: { type: string }
+        company_id: { type: string }
+        company_external_id: { type: string }
+
+    ContactList:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Contact'
+        next: { type: string, nullable: true }
+
+    Shipment:
+      type: object
+      properties:
+        id: { type: string }
+        external_id: { type: string, description: ID сделки Битрикс24 }
+        shipment_id: { type: string }
+        number: { type: string }
+        client_id: { type: string }
+        client_external_id: { type: string }
+        batch_number: { type: string }
+        carrier_id: { type: string }
+        route: { type: string }
+        weight_kg: { type: number }
+        amount: { type: number }
+        currency: { type: string, example: BYN }
+        status: { type: string, description: Статус отправки; в B24 — STAGE_ID }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        version: { type: integer, description: Монотонная версия для отбрасывания запоздавших событий }
+        deleted: { type: boolean }
+
+    ShipmentInput:
+      type: object
+      properties:
+        external_id: { type: string }
+        shipment_id: { type: string }
+        number: { type: string }
+        client_id: { type: string }
+        client_external_id: { type: string }
+        batch_number: { type: string }
+        carrier_id: { type: string }
+        route: { type: string }
+        weight_kg: { type: number }
+        amount: { type: number }
+        currency: { type: string }
+        status: { type: string, description: Статус отправки; в B24 — STAGE_ID }
+
+    ShipmentList:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Shipment'
+        next: { type: string, nullable: true }

@@ -1,0 +1,313 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Firmova\LastochkaB24;
+
+use Firmova\LastochkaB24\Bitrix24\EntityGateway;
+use Firmova\LastochkaB24\Bitrix24\EventNormalizer as B24EventNormalizer;
+use Firmova\LastochkaB24\Bitrix24\RestClient;
+use Firmova\LastochkaB24\Bitrix24\UserFieldSetup;
+use Firmova\LastochkaB24\Bitrix24\WebhookVerifier as B24WebhookVerifier;
+use Firmova\LastochkaB24\Http\B24WebhookController;
+use Firmova\LastochkaB24\Http\HealthController;
+use Firmova\LastochkaB24\Http\LastochkaWebhookController;
+use Firmova\LastochkaB24\Lastochka\ClientInterface;
+use Firmova\LastochkaB24\Lastochka\EventNormalizer as LastochkaEventNormalizer;
+use Firmova\LastochkaB24\Lastochka\HttpApiClient;
+use Firmova\LastochkaB24\Lastochka\MockApiClient;
+use Firmova\LastochkaB24\Lastochka\WebhookVerifier as LastochkaWebhookVerifier;
+use Firmova\LastochkaB24\Queue\Worker;
+use Firmova\LastochkaB24\Storage\Database;
+use Firmova\LastochkaB24\Storage\Migrator;
+use Firmova\LastochkaB24\Storage\Repository\CursorRepository;
+use Firmova\LastochkaB24\Storage\Repository\EventRepository;
+use Firmova\LastochkaB24\Storage\Repository\IdempotencyRepository;
+use Firmova\LastochkaB24\Storage\Repository\JobRepository;
+use Firmova\LastochkaB24\Storage\Repository\MapRepository;
+use Firmova\LastochkaB24\Storage\Repository\SyncLogRepository;
+use Firmova\LastochkaB24\Support\Config;
+use Firmova\LastochkaB24\Support\HttpClient;
+use Firmova\LastochkaB24\Support\Logger;
+use Firmova\LastochkaB24\Support\RateLimiter;
+use Firmova\LastochkaB24\Sync\ConflictResolver;
+use Firmova\LastochkaB24\Sync\Mapper;
+use Firmova\LastochkaB24\Sync\SyncEngine;
+
+/**
+ * Простой контейнер зависимостей без фреймворка.
+ */
+final class App
+{
+    private ?Config $config = null;
+    private ?Logger $logger = null;
+    private ?Database $database = null;
+    private ?HttpClient $httpClient = null;
+    private ?RestClient $restClient = null;
+    private ?EntityGateway $b24Gateway = null;
+    private ?ClientInterface $lastochkaClient = null;
+    private ?Mapper $mapper = null;
+    private ?SyncEngine $syncEngine = null;
+    private ?Worker $worker = null;
+
+    public function __construct(?Config $config = null)
+    {
+        $this->config = $config;
+    }
+
+    public function config(): Config
+    {
+        return $this->config ??= Config::fromFile(APP_ROOT . '/config/config.php');
+    }
+
+    public function logger(): Logger
+    {
+        return $this->logger ??= new Logger(
+            'app',
+            (string) $this->config()->get('logging.file', ''),
+            (string) $this->config()->get('logging.level', 'info'),
+            (bool) $this->config()->get('logging.debug', false)
+        );
+    }
+
+    public function db(): Database
+    {
+        return $this->database ??= new Database(
+            (string) $this->config()->get('db.dsn', 'sqlite:' . APP_ROOT . '/var/data.sqlite'),
+            $this->config()->get('db.username'),
+            $this->config()->get('db.password')
+        );
+    }
+
+    public function migrationsDir(): string
+    {
+        $driver = $this->db()->driver();
+
+        return APP_ROOT . '/migrations/' . ($driver === 'mysql' ? 'mysql' : 'sqlite');
+    }
+
+    public function migrator(): Migrator
+    {
+        return new Migrator($this->db());
+    }
+
+    public function events(): EventRepository
+    {
+        return new EventRepository($this->db());
+    }
+
+    public function jobs(): JobRepository
+    {
+        return new JobRepository($this->db());
+    }
+
+    public function maps(): MapRepository
+    {
+        return new MapRepository($this->db());
+    }
+
+    public function cursors(): CursorRepository
+    {
+        return new CursorRepository($this->db());
+    }
+
+    public function idempotency(): IdempotencyRepository
+    {
+        return new IdempotencyRepository($this->db());
+    }
+
+    public function syncLog(): SyncLogRepository
+    {
+        return new SyncLogRepository($this->db());
+    }
+
+    public function http(): HttpClient
+    {
+        return $this->httpClient ??= new HttpClient(
+            $this->logger(),
+            (int) $this->config()->get('http.timeout', 20),
+            (int) $this->config()->get('http.retries', 3)
+        );
+    }
+
+    public function rest(): RestClient
+    {
+        if ($this->restClient !== null) {
+            return $this->restClient;
+        }
+
+        $webhook = (string) $this->config()->get('b24.inbound_webhook', '');
+        if ($webhook === '') {
+            throw new \RuntimeException('Не задан B24_INBOUND_WEBHOOK (входящий вебхук Битрикс24)');
+        }
+
+        $this->restClient = new RestClient(
+            rtrim($webhook, '/') . '/',
+            $this->http(),
+            $this->logger(),
+            ((int) $this->config()->get('b24.min_interval_ms', 550)) / 1000,
+            new RateLimiter($this->db())
+        );
+
+        return $this->restClient;
+    }
+
+    public function userFieldSetup(): UserFieldSetup
+    {
+        return new UserFieldSetup($this->rest());
+    }
+
+    public function b24(): EntityGateway
+    {
+        if ($this->b24Gateway !== null) {
+            return $this->b24Gateway;
+        }
+
+        $category = $this->config()->get('b24.deal_category_id');
+        $categoryId = ($category === null || $category === '') ? null : (int) $category;
+
+        return $this->b24Gateway = new EntityGateway($this->rest(), $categoryId);
+    }
+
+    public function lastochka(): ClientInterface
+    {
+        if ($this->lastochkaClient !== null) {
+            return $this->lastochkaClient;
+        }
+
+        $driver = (string) $this->config()->get('lastochka.driver', 'http');
+
+        if ($driver === 'mock') {
+            $this->lastochkaClient = new MockApiClient();
+
+            return $this->lastochkaClient;
+        }
+
+        $baseUrl = (string) $this->config()->get('lastochka.base_url', '');
+        if ($baseUrl === '') {
+            throw new \RuntimeException('Не задан LASTOCHKA_BASE_URL');
+        }
+
+        $this->lastochkaClient = new HttpApiClient(
+            $baseUrl,
+            [
+                'paths' => $this->config()->get('lastochka.paths', []),
+                'changes_path' => $this->config()->get('lastochka.changes_path', ''),
+                'changes_resource_map' => $this->config()->get('lastochka.changes_resource_map', []),
+                'health_path' => $this->config()->get('lastochka.health_path', ''),
+                'resource_aliases' => $this->config()->get('lastochka.resource_aliases', []),
+                'auth' => $this->config()->get('lastochka.auth', []),
+                'signature' => $this->config()->get('lastochka.signature', []),
+                'timeout' => (int) $this->config()->get('lastochka.timeout', 20),
+                'retries' => (int) $this->config()->get('lastochka.retries', 3),
+            ],
+            $this->http(),
+            $this->logger()
+        );
+
+        return $this->lastochkaClient;
+    }
+
+    public function mapper(): Mapper
+    {
+        if ($this->mapper !== null) {
+            return $this->mapper;
+        }
+
+        /** @var array<string, mixed> $mapping */
+        $mapping = require APP_ROOT . '/config/mapping.php';
+        $this->mapper = new Mapper($mapping);
+
+        return $this->mapper;
+    }
+
+    public function syncEngine(): SyncEngine
+    {
+        return $this->syncEngine ??= new SyncEngine(
+            $this->config(),
+            $this->b24(),
+            $this->lastochka(),
+            $this->mapper(),
+            $this->maps(),
+            $this->cursors(),
+            $this->jobs(),
+            $this->syncLog(),
+            new ConflictResolver($this->config()->section('sync.conflict')),
+            $this->logger(),
+            $this->idempotency()
+        );
+    }
+
+    public function worker(): Worker
+    {
+        return $this->worker ??= new Worker(
+            $this->jobs(),
+            $this->idempotency(),
+            $this->syncEngine(),
+            $this->config(),
+            $this->logger()
+        );
+    }
+
+    public function b24WebhookVerifier(): B24WebhookVerifier
+    {
+        return new B24WebhookVerifier(
+            (string) $this->config()->get('b24.outgoing_token', ''),
+            (string) $this->config()->get('b24.domain', '') ?: null,
+            (string) $this->config()->get('b24.member_id', '') ?: null,
+            (string) $this->config()->get('b24.outgoing_token_previous', '') ?: null
+        );
+    }
+
+    public function lastochkaWebhookVerifier(): LastochkaWebhookVerifier
+    {
+        return new LastochkaWebhookVerifier(
+            (string) $this->config()->get('lastochka.webhook_secret', ''),
+            (string) $this->config()->get('lastochka.webhook_signature_header', 'X-Lastochka-Signature'),
+            (string) $this->config()->get('lastochka.webhook_timestamp_header', 'X-Lastochka-Timestamp'),
+            (int) $this->config()->get('lastochka.webhook_tolerance', 300),
+            (string) $this->config()->get('lastochka.webhook_secret_previous', '') ?: null
+        );
+    }
+
+    public function b24WebhookController(): B24WebhookController
+    {
+        return new B24WebhookController(
+            $this->b24WebhookVerifier(),
+            new B24EventNormalizer(),
+            $this->events(),
+            $this->syncEngine(),
+            $this->logger(),
+            (int) $this->config()->get('http.max_body_bytes', 1048576),
+            (array) $this->config()->get('b24.allowed_ips', [])
+        );
+    }
+
+    public function lastochkaWebhookController(): LastochkaWebhookController
+    {
+        return new LastochkaWebhookController(
+            $this->lastochkaWebhookVerifier(),
+            new LastochkaEventNormalizer($this->config()->section('lastochka.resource_aliases')),
+            $this->events(),
+            $this->syncEngine(),
+            $this->logger(),
+            (string) $this->config()->get('lastochka.webhook_mode', 'payload') === 'payload',
+            (int) $this->config()->get('http.max_body_bytes', 1048576),
+            (array) $this->config()->get('lastochka.allowed_ips', [])
+        );
+    }
+
+    public function healthController(): HealthController
+    {
+        return new HealthController(
+            $this->db(),
+            $this->events(),
+            $this->jobs(),
+            $this->maps(),
+            $this->cursors(),
+            $this->syncLog(),
+            $this->config(),
+            $this->logger()
+        );
+    }
+}

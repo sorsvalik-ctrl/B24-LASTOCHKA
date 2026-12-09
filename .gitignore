@@ -1,0 +1,16 @@
+.env
+.env.local
+
+# Локальные данные, БД и логи
+var/
+dist/
+
+# Composer / IDE
+vendor/
+.idea/
+.vscode/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db

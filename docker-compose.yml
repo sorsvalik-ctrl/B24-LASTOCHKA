@@ -1,0 +1,38 @@
+services:
+  app:
+    build: .
+    env_file: .env
+    volumes:
+      - ./:/app
+    command: php-fpm
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "8080:80"
+    volumes:
+      - ./:/app:ro
+      - ./docker/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - app
+
+  worker:
+    build: .
+    env_file: .env
+    volumes:
+      - ./:/app
+    command: php bin/console.php queue:work --sleep=5 --limit=200
+    depends_on:
+      - app
+    restart: unless-stopped
+
+  # Опционально: cron-контейнер. Раскомментируйте, если не используете cron хоста.
+  # cron:
+  #   build: .
+  #   env_file: .env
+  #   volumes:
+  #     - ./:/app
+  #     - ./docker/crontab:/etc/crontabs/root:ro
+  #   command: crond -f -l 2
+  #   depends_on:
+  #     - app
