@@ -385,11 +385,16 @@ final class JobRepository
 
         // Условный UPDATE по attempts защищает от гонки: если задача уже
         // была перехвачена и её attempts изменился, мы не перезапишем её.
-        $guard = 'id = :id AND status = :status AND attempts = :attempts';
+        // Проверка locked_until обязательна: между истечением lease и
+        // reclaimExpired() задача ещё имеет status=running, но старый воркер
+        // уже не вправе менять её состояние.
+        $guard = 'id = :id AND status = :status AND attempts = :attempts
+                  AND (locked_until IS NULL OR locked_until >= :now)';
         $guardParams = [
             'id' => $id,
             'status' => 'running',
             'attempts' => $attempts,
+            'now' => $now,
         ];
 
         if ($workerId !== null) {
@@ -445,17 +450,23 @@ final class JobRepository
      */
     public function kill(int $id, string $error, ?string $workerId = null, ?string $leaseToken = null): bool
     {
+        $now = Clock::now();
+        // locked_until проверяется прямо в UPDATE: после истечения lease
+        // старый воркер не должен перевести задачу в DLQ, даже если
+        // reclaimExpired() ещё не успел вернуть её в pending.
         $sql = 'UPDATE jobs SET status = :status, finished_at = :finished_at, updated_at = :updated_at,
                  locked_by = NULL, locked_at = NULL, locked_until = NULL,
                  heartbeat_at = NULL, lease_token = NULL, last_error = :error
-             WHERE id = :id AND status = :running';
+             WHERE id = :id AND status = :running
+               AND (locked_until IS NULL OR locked_until >= :now)';
         $params = [
             'status' => 'dead',
-            'finished_at' => Clock::now(),
-            'updated_at' => Clock::now(),
+            'finished_at' => $now,
+            'updated_at' => $now,
             'error' => mb_substr($error, 0, 4000),
             'id' => $id,
             'running' => 'running',
+            'now' => $now,
         ];
 
         if ($workerId !== null) {

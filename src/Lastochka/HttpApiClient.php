@@ -136,14 +136,17 @@ final class HttpApiClient implements ClientInterface
             'query' => array_filter($query, static fn ($value): bool => $value !== null && $value !== ''),
             'timeout' => (int) ($this->options['timeout'] ?? 20),
             'retries' => (int) ($this->options['retries'] ?? 3),
-            // GET — безопасно; PATCH/DELETE идемпотентны; POST — только если
-            // поставщик подтвердил поддержку Idempotency-Key.
+            // GET — безопасно; DELETE идемпотентен; PATCH/POST повторяем
+            // только при подтверждённой поддержке Idempotency-Key.
             'retry_mode' => match ($method) {
                 'GET', 'HEAD' => 'safe',
-                'PATCH', 'DELETE' => 'idempotent',
+                'DELETE' => 'idempotent',
                 default => 'auto',
             },
             'idempotency_supported' => (bool) ($this->options['idempotency_supported'] ?? false),
+            // Явная гарантия API, что 429/425 не выполнили мутацию. По
+            // умолчанию false: без Idempotency-Key POST/PATCH не повторяем.
+            'retry_rate_limited_mutations' => (bool) ($this->options['retry_rate_limited_mutations'] ?? false),
         ];
 
         if ($body !== null) {

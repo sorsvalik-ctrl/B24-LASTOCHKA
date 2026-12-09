@@ -214,6 +214,68 @@ test('Inbox: worker отмечает событие processed только по�
     TestCase::assertNotNull($event['processed_at']);
 });
 
+test('Inbox: сбой между complete и markEventProcessed восстанавливается воркером', static function (): void {
+    [$engine, $b24, , $db] = makeSyncEngine();
+    $b24->seed('counterparty', '101', b24Company());
+
+    $jobs = new JobRepository($db);
+    $events = new EventRepository($db, $jobs);
+    $job = $engine->planB24Event([
+        'entity_type' => 'counterparty',
+        'entity_id' => '101',
+        'action' => 'update',
+    ]);
+    TestCase::assertNotNull($job);
+
+    $accepted = $events->accept(
+        'b24',
+        'b24:event:crash-after-complete',
+        'ONCRMCOMPANYUPDATE',
+        'counterparty',
+        '101',
+        [],
+        $job
+    );
+
+    $reserved = $jobs->reserve('default', 'worker-1', 60);
+    TestCase::assertNotNull($reserved);
+    TestCase::assertTrue($jobs->complete(
+        (int) $reserved['id'],
+        'worker-1',
+        (string) $reserved['lease_token']
+    ));
+
+    // Имитируем аварийное завершение сразу после complete(), до
+    // markEventProcessed(): задача done, событие всё ещё queued.
+    $event = $db->fetch('SELECT * FROM events WHERE id = :id', ['id' => $accepted['event_id']]);
+    TestCase::assertSame('queued', $event['status']);
+    TestCase::assertSame('done', $db->fetch('SELECT status FROM jobs WHERE id = :id', ['id' => $accepted['job_id']])['status']);
+
+    // Необработанное событие нельзя удалять даже при очистке.
+    $db->execute(
+        'UPDATE events SET received_at = :old WHERE id = :id',
+        ['old' => Clock::plusSeconds(-90 * 86400), 'id' => $accepted['event_id']]
+    );
+    TestCase::assertSame(0, $events->purgeProcessed(30));
+
+    $worker = new Worker(
+        $jobs,
+        new IdempotencyRepository($db),
+        $engine,
+        new Config(['sync' => ['retention_days' => 14], 'queue' => ['lease_seconds' => 900]]),
+        new Logger('test', null, 'error'),
+        null,
+        $events
+    );
+
+    $worker->runOnce(1);
+
+    $event = $db->fetch('SELECT * FROM events WHERE id = :id', ['id' => $accepted['event_id']]);
+    TestCase::assertSame('processed', $event['status']);
+    TestCase::assertNotNull($event['processed_at']);
+    TestCase::assertCount(1, $db->fetchAll('SELECT * FROM jobs'));
+});
+
 test('Inbox: неоднозначный CREATE переводит задачу в DLQ, событие в failed', static function (): void {
     $mock = new \Firmova\LastochkaB24\Lastochka\MockApiClient();
     $client = new \Firmova\LastochkaB24\Tests\Support\AmbiguousCreateClient($mock, 1, false);

@@ -54,6 +54,17 @@ switch ($path) {
         echo json_encode(['ok' => true, 'count' => $count]);
         return;
 
+    case '/rate-limit-425':
+        if ($count === 1) {
+            header('Retry-After: 1');
+            http_response_code(425);
+            echo json_encode(['error' => 'too_early']);
+            return;
+        }
+
+        echo json_encode(['ok' => true, 'count' => $count]);
+        return;
+
     case '/slow':
         usleep(2_000_000);
         echo json_encode(['ok' => true]);

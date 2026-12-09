@@ -90,6 +90,56 @@ test('Очередь: старый воркер не может завершит
     TestCase::assertSame('pending', $row['status']);
 });
 
+test('Очередь: fail не меняет задачу после истечения lease до reclaim', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('test.job', []);
+    $job = $jobs->reserve('default', 'worker-1', 60);
+    TestCase::assertNotNull($job);
+
+    $db->execute(
+        'UPDATE jobs SET locked_until = :past WHERE id = :id',
+        ['past' => Clock::plusSeconds(-5), 'id' => $id]
+    );
+
+    // reclaimExpired() ещё не вызывался: задача всё ещё running, но lease
+    // уже истёк. Старый воркер не должен её менять.
+    $status = $jobs->fail($id, 'поздняя ошибка', null, 'worker-1', (string) $job['lease_token']);
+
+    TestCase::assertSame('stale', $status);
+
+    $row = $db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
+    TestCase::assertSame('running', $row['status']);
+    TestCase::assertSame('worker-1', $row['locked_by']);
+    TestCase::assertSame((string) $job['lease_token'], $row['lease_token']);
+    TestCase::assertNull($row['last_error']);
+});
+
+test('Очередь: kill не меняет задачу после истечения lease до reclaim', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+
+    $id = $jobs->push('test.job', []);
+    $job = $jobs->reserve('default', 'worker-1', 60);
+    TestCase::assertNotNull($job);
+
+    $db->execute(
+        'UPDATE jobs SET locked_until = :past WHERE id = :id',
+        ['past' => Clock::plusSeconds(-5), 'id' => $id]
+    );
+
+    $killed = $jobs->kill($id, 'неоднозначный CREATE', 'worker-1', (string) $job['lease_token']);
+
+    TestCase::assertFalse($killed);
+
+    $row = $db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
+    TestCase::assertSame('running', $row['status']);
+    TestCase::assertSame('worker-1', $row['locked_by']);
+    TestCase::assertSame((string) $job['lease_token'], $row['lease_token']);
+    TestCase::assertNull($row['last_error']);
+});
+
 test('Воркер восстанавливает зависшую задачу с истёкшим lease', static function (): void {
     [$engine, $b24, , $db] = makeSyncEngine();
     $b24->seed('counterparty', '101', b24Company());

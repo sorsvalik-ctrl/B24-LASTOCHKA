@@ -36,6 +36,7 @@ final class HttpClient
      *   retries?: int,
      *   retry_mode?: 'auto'|'safe'|'idempotent'|'none',
      *   idempotency_supported?: bool,
+     *   retry_rate_limited_mutations?: bool,
      *   max_retry_seconds?: int,
      *   idempotency_key?: string,
      *   signer?: callable(string, string, string, array<string, string>): array<string, string>,
@@ -52,6 +53,7 @@ final class HttpClient
         $retryMode = (string) ($options['retry_mode'] ?? 'auto');
         $idempotencySupported = (bool) ($options['idempotency_supported'] ?? false);
         $idempotencyKey = isset($options['idempotency_key']) ? (string) $options['idempotency_key'] : '';
+        $retryRateLimitedMutations = (bool) ($options['retry_rate_limited_mutations'] ?? false);
         $canRetry = $this->canRetry($method, $retryMode, $idempotencySupported, $idempotencyKey);
         $mutating = in_array($method, ['POST', 'PATCH', 'PUT'], true);
 
@@ -149,9 +151,24 @@ final class HttpClient
                 $ambiguous
             );
 
-            // 429/425 означают, что сервер не принял операцию: повторять
-            // безопасно даже для POST. Остальные ошибки — только по политике.
-            $retryAllowed = $status === 429 || $status === 425 || $canRetry;
+            // 429/425 обычно означают, что сервер не выполнил операцию, но
+            // это не универсальная гарантия для конкретного API. Мутацию
+            // (POST/PATCH) повторяем только при подтверждённой идемпотентности
+            // или явном разрешении вызывающего кода. Без этого старый код
+            // повторял POST даже без Idempotency-Key.
+            $retryAllowed = $canRetry;
+
+            if (!$retryAllowed
+                && ($status === 429 || $status === 425)
+                && $retryMode !== 'none'
+            ) {
+                $retryAllowed = $this->canRetryRateLimitedMutation(
+                    $method,
+                    $idempotencySupported,
+                    $idempotencyKey,
+                    $retryRateLimitedMutations
+                );
+            }
 
             if (!$lastError->isRetryable() || !$retryAllowed || $attempt > $retries
                 || $this->retryBudgetExceeded($startedAt, $maxRetrySeconds)
@@ -189,6 +206,23 @@ final class HttpClient
                     && $idempotencySupported
                     && $idempotencyKey !== ''),
         };
+    }
+
+    /**
+     * Повтор мутации после 429/425. Без Idempotency-Key (или явной гарантии
+     * API) нельзя утверждать, что операция не была выполнена.
+     */
+    private function canRetryRateLimitedMutation(
+        string $method,
+        bool $idempotencySupported,
+        string $idempotencyKey,
+        bool $explicitlyAllowed
+    ): bool {
+        if (!in_array($method, ['POST', 'PATCH'], true)) {
+            return false;
+        }
+
+        return $explicitlyAllowed || ($idempotencySupported && $idempotencyKey !== '');
     }
 
     private function isAmbiguousCurlError(int $errno): bool

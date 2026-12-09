@@ -372,6 +372,85 @@ final class EventRepository
         return (int) ($row['cnt'] ?? 0);
     }
 
+    /**
+     * Восстанавливает согласованность статусов событий и задач после сбоя
+     * между complete()/fail() и markProcessed()/markFailed().
+     *
+     * Событие остаётся queued, хотя задача уже done/dead. Возвращает число
+     * исправленных событий; необработанные события не удаляются.
+     *
+     * @return array{processed: int, failed: int}
+     */
+    public function reconcileJobStatuses(int $limit = 100): array
+    {
+        $limit = max(1, $limit);
+        $dedupe = $this->dedupeConcatSql();
+
+        $rows = $this->db->fetchAll(
+            'SELECT e.id, j.status AS job_status
+             FROM events e
+             JOIN jobs j ON j.event_id = e.id OR j.dedupe_key = ' . $dedupe . '
+             WHERE e.status IN (:new_status, :queued_status)
+               AND j.status IN (:done, :dead)
+             ORDER BY e.id ASC LIMIT ' . $limit,
+            [
+                'new_status' => 'new',
+                'queued_status' => 'queued',
+                'done' => 'done',
+                'dead' => 'dead',
+            ]
+        );
+
+        $processed = 0;
+        $failed = 0;
+
+        foreach ($rows as $row) {
+            $eventId = (int) $row['id'];
+            $jobStatus = (string) $row['job_status'];
+
+            if ($jobStatus === 'done') {
+                $statement = $this->db->execute(
+                    'UPDATE events
+                     SET status = :status, processed_at = :processed_at, error = NULL
+                     WHERE id = :id AND status IN (:new_status, :queued_status)',
+                    [
+                        'status' => 'processed',
+                        'processed_at' => Clock::now(),
+                        'id' => $eventId,
+                        'new_status' => 'new',
+                        'queued_status' => 'queued',
+                    ]
+                );
+
+                if ($statement->rowCount() > 0) {
+                    $processed++;
+                }
+
+                continue;
+            }
+
+            $statement = $this->db->execute(
+                'UPDATE events
+                 SET status = :status, processed_at = :processed_at, error = :error
+                 WHERE id = :id AND status IN (:new_status, :queued_status)',
+                [
+                    'status' => 'failed',
+                    'processed_at' => Clock::now(),
+                    'error' => 'job is dead',
+                    'id' => $eventId,
+                    'new_status' => 'new',
+                    'queued_status' => 'queued',
+                ]
+            );
+
+            if ($statement->rowCount() > 0) {
+                $failed++;
+            }
+        }
+
+        return ['processed' => $processed, 'failed' => $failed];
+    }
+
     private function dedupeConcatSql(): string
     {
         return $this->db->driver() === 'mysql'

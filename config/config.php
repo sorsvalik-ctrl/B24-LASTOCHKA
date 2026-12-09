@@ -97,6 +97,9 @@ return [
         // Подтверждена ли поставщиком поддержка Idempotency-Key для POST.
         // По умолчанию false: неоднозначный CREATE не повторяем автоматически.
         'idempotency_supported' => Env::bool('LASTOCHKA_IDEMPOTENCY_SUPPORTED', false),
+        // Явная гарантия, что 429/425 не выполнили мутацию. Включать только
+        // после подтверждения поставщиком; иначе POST/PATCH не повторяются.
+        'retry_rate_limited_mutations' => Env::bool('LASTOCHKA_RETRY_RATE_LIMITED_MUTATIONS', false),
 
         'auth' => [
             // bearer | api_key | basic | none

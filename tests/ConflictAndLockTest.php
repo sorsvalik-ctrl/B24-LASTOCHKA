@@ -128,13 +128,152 @@ test('Блокировка: просроченную блокировку мож
     TestCase::assertTrue($locks->acquire('counterparty:101', 'owner-b', 60));
 });
 
+test('Блокировка: renew продлевает TTL только для текущего владельца', static function (): void {
+    $db = freshTestDb();
+    $locks = new LockRepository($db);
+    $name = LockRepository::entityName('counterparty', '101', null);
+
+    TestCase::assertTrue($locks->acquire($name, 'owner-a', 5));
+    $before = (string) $db->fetch('SELECT expires_at FROM sync_locks WHERE name = :name', ['name' => $name])['expires_at'];
+
+    TestCase::assertTrue($locks->renew($name, 'owner-a', 120));
+    $after = (string) $db->fetch('SELECT expires_at FROM sync_locks WHERE name = :name', ['name' => $name])['expires_at'];
+    TestCase::assertTrue($after > $before, 'TTL должен увеличиться');
+
+    TestCase::assertFalse($locks->renew($name, 'owner-b', 120), 'Чужой владелец не может продлить блокировку');
+
+    $db->execute(
+        'UPDATE sync_locks SET expires_at = :past WHERE name = :name',
+        ['past' => \Firmova\LastochkaB24\Support\Clock::plusSeconds(-10), 'name' => $name]
+    );
+    TestCase::assertFalse($locks->renew($name, 'owner-a', 120), 'Просроченную блокировку не воскрешаем');
+});
+
+test('Блокировка: старый владелец не освобождает блокировку нового', static function (): void {
+    $db = freshTestDb();
+    $locks = new LockRepository($db);
+    $name = LockRepository::entityName('counterparty', '101', null);
+
+    TestCase::assertTrue($locks->acquire($name, 'owner-a', 5));
+    $db->execute(
+        'UPDATE sync_locks SET expires_at = :past WHERE name = :name',
+        ['past' => \Firmova\LastochkaB24\Support\Clock::plusSeconds(-10), 'name' => $name]
+    );
+
+    TestCase::assertTrue($locks->acquire($name, 'owner-b', 60));
+    $locks->release($name, 'owner-a');
+
+    TestCase::assertTrue($locks->isLocked($name));
+    $row = $db->fetch('SELECT owner FROM sync_locks WHERE name = :name', ['name' => $name]);
+    TestCase::assertSame('owner-b', $row['owner']);
+
+    $locks->release($name, 'owner-b');
+    TestCase::assertFalse($locks->isLocked($name));
+});
+
+test('Блокировка: B24 и Ласточка используют одно имя для связанной сущности', static function (): void {
+    $db = freshTestDb();
+    $locks = new LockRepository($db);
+    [$engine, $b24, $lastochka] = makeSyncEngine('both', 'both', null, $locks);
+
+    $b24->seed('counterparty', '101', b24Company());
+    $lastochka->seed('counterparty', [
+        'id' => 'LO-1',
+        'name' => 'ООО «Ромашка»',
+        'external_id' => '101',
+        'updated_at' => '2026-12-02T10:00:00Z',
+    ]);
+
+    (new \Firmova\LastochkaB24\Storage\Repository\MapRepository($db))->upsert(
+        'counterparty',
+        '101',
+        'LO-1'
+    );
+
+    $name = LockRepository::entityName('counterparty', '101', 'LO-1');
+    TestCase::assertSame('entity:counterparty:b24:101', $name);
+    TestCase::assertTrue($locks->acquire($name, 'other-process', 60));
+
+    try {
+        $engine->syncFromB24('counterparty', '101');
+        TestCase::assertTrue(false, 'B24-направление должно ждать единую блокировку');
+    } catch (SyncException $e) {
+        TestCase::assertStringContains('уже синхронизируется', $e->getMessage());
+    }
+
+    try {
+        $engine->syncFromLastochka('counterparty', 'LO-1');
+        TestCase::assertTrue(false, 'Lastochka-направление должно ждать ту же блокировку');
+    } catch (SyncException $e) {
+        TestCase::assertStringContains('уже синхронизируется', $e->getMessage());
+    }
+
+    $locks->release($name, 'other-process');
+});
+
+test('Сериализация: встречные B24→Lastochka и Lastochka→B24 не идут параллельно', static function (): void {
+    $path = sys_get_temp_dir() . '/lastochka-lock-' . bin2hex(random_bytes(6)) . '.sqlite';
+    $barrier = $path . '.barrier';
+
+    $db = new \Firmova\LastochkaB24\Storage\Database('sqlite:' . $path);
+    (new \Firmova\LastochkaB24\Storage\Migrator($db))->migrate(APP_ROOT . '/migrations/sqlite');
+    (new \Firmova\LastochkaB24\Storage\Repository\MapRepository($db))->upsert(
+        'counterparty',
+        '101',
+        'LO-1'
+    );
+
+    $script = __DIR__ . '/scripts/sync_entity.php';
+    $first = startPhpProcess($script, ['sqlite:' . $path, 'b24', $barrier]);
+    $second = startPhpProcess($script, ['sqlite:' . $path, 'lastochka', $barrier]);
+
+    // Ждём готовности обоих процессов, затем отпускаем барьер.
+    $deadline = microtime(true) + 10;
+
+    while (microtime(true) < $deadline) {
+        if (file_exists($barrier . '.b24.ready') && file_exists($barrier . '.lastochka.ready')) {
+            break;
+        }
+
+        usleep(20_000);
+    }
+
+    touch($barrier);
+
+    $results = waitPhpProcesses([$first, $second]);
+    @unlink($barrier);
+    @unlink($barrier . '.b24.ready');
+    @unlink($barrier . '.lastochka.ready');
+
+    $statuses = [];
+
+    foreach ($results as $result) {
+        TestCase::assertSame(0, $result['code'], 'Процесс завершился ошибкой: ' . $result['stderr']);
+        $decoded = json_decode(trim($result['stdout']), true);
+        TestCase::assertTrue(is_array($decoded), 'Некорректный вывод процесса: ' . $result['stdout']);
+        $statuses[] = $decoded['status'];
+    }
+
+    sort($statuses);
+    TestCase::assertSame(['locked', 'ok'], $statuses, 'Одна из встречных синхронизаций должна получить lock busy');
+
+    $check = new \Firmova\LastochkaB24\Storage\Database('sqlite:' . $path);
+    TestCase::assertCount(0, $check->fetchAll('SELECT * FROM sync_locks'));
+    TestCase::assertCount(1, $check->fetchAll('SELECT * FROM entity_map'));
+
+    @unlink($path);
+    @unlink($path . '-wal');
+    @unlink($path . '-shm');
+});
+
 test('Сериализация: занятая сущность не синхронизируется параллельно', static function (): void {
     $db = freshTestDb();
     $locks = new LockRepository($db);
     [$engine, $b24] = makeSyncEngine('both', 'both', null, $locks);
     $b24->seed('counterparty', '101', b24Company());
 
-    TestCase::assertTrue($locks->acquire('b24:counterparty:101', 'other-process', 60));
+    $lockName = LockRepository::entityName('counterparty', '101', null);
+    TestCase::assertTrue($locks->acquire($lockName, 'other-process', 60));
 
     try {
         $engine->syncFromB24('counterparty', '101');
@@ -143,7 +282,7 @@ test('Сериализация: занятая сущность не синхр�
         TestCase::assertStringContains('уже синхронизируется', $e->getMessage());
     }
 
-    $locks->release('b24:counterparty:101', 'other-process');
+    $locks->release($lockName, 'other-process');
 
     $result = $engine->syncFromB24('counterparty', '101');
     TestCase::assertSame('ok', $result['status']);

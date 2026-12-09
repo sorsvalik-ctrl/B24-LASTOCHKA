@@ -174,3 +174,82 @@ test('Lease: heartbeat возвращает false после смены токе
 
     TestCase::assertFalse($jobs->heartbeat($id, 'worker-1', 60, (string) $job['lease_token']));
 });
+
+test('Lease: без pcntl_fork дочерний процесс не запускается и stop не зависает', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+    $id = $jobs->push('test.job', []);
+    $job = $jobs->reserve('default', 'worker-1', 60);
+    TestCase::assertNotNull($job);
+
+    $heartbeat = new LeaseHeartbeat(
+        $jobs,
+        $id,
+        'worker-1',
+        (string) $job['lease_token'],
+        60,
+        60,
+        new Logger('test', null, 'error'),
+        ['pcntl_fork' => false, 'pcntl_waitpid' => true, 'posix_kill' => true, 'posix_getppid' => true]
+    );
+
+    $heartbeat->start();
+    TestCase::assertNull($heartbeat->childPid());
+
+    $started = microtime(true);
+    $heartbeat->stop();
+    TestCase::assertTrue(microtime(true) - $started < 1.0, 'stop без ребёнка должен быть мгновенным');
+});
+
+test('Lease: при доступном pcntl_fork, но недоступном posix_kill ребёнок не создаётся', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+    $id = $jobs->push('test.job', []);
+    $job = $jobs->reserve('default', 'worker-1', 60);
+    TestCase::assertNotNull($job);
+
+    $heartbeat = new LeaseHeartbeat(
+        $jobs,
+        $id,
+        'worker-1',
+        (string) $job['lease_token'],
+        60,
+        60,
+        new Logger('test', null, 'error'),
+        ['pcntl_fork' => true, 'pcntl_waitpid' => true, 'posix_kill' => false, 'posix_getppid' => true]
+    );
+
+    $heartbeat->start();
+    TestCase::assertNull($heartbeat->childPid(), 'Без kill нельзя гарантированно завершить ребёнка');
+
+    $started = microtime(true);
+    $heartbeat->stop();
+    TestCase::assertTrue(microtime(true) - $started < 1.0, 'stop не должен ждать несуществующего ребёнка');
+});
+
+test('Lease: при доступном pcntl_fork, но недоступном posix_getppid используется kill(0)', static function (): void {
+    $db = freshTestDb();
+    $jobs = new JobRepository($db);
+    $id = $jobs->push('test.job', []);
+    $job = $jobs->reserve('default', 'worker-1', 60);
+    TestCase::assertNotNull($job);
+
+    $heartbeat = new LeaseHeartbeat(
+        $jobs,
+        $id,
+        'worker-1',
+        (string) $job['lease_token'],
+        60,
+        60,
+        new Logger('test', null, 'error'),
+        ['pcntl_fork' => true, 'pcntl_waitpid' => true, 'posix_kill' => true, 'posix_getppid' => false]
+    );
+
+    $heartbeat->start();
+    TestCase::assertNotNull($heartbeat->childPid());
+
+    $started = microtime(true);
+    $heartbeat->stop();
+    TestCase::assertTrue(microtime(true) - $started < 3.5, 'stop должен завершить ребёнка без блокировки');
+    TestCase::assertNull($heartbeat->childPid());
+});

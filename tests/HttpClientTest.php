@@ -61,7 +61,7 @@ test('HTTP: POST без Idempotency-Key не повторяется после 5
     }
 });
 
-test('HTTP: 429 с Retry-After повторяется даже для POST', static function (): void {
+test('HTTP: 429 с Retry-After повторяется для POST с подтверждённым Idempotency-Key', static function (): void {
     $server = startTestHttpServer();
     $logger = new Logger('test', null, 'error');
     $client = new HttpClient($logger, 5, 2);
@@ -71,7 +71,112 @@ test('HTTP: 429 с Retry-After повторяется даже для POST', sta
         $response = $client->request('POST', $url, [
             'json' => ['name' => 'test'],
             'retries' => 1,
-            'retry_mode' => 'none',
+            'idempotency_supported' => true,
+            'idempotency_key' => 'confirmed-key-1',
+            'max_retry_seconds' => 10,
+        ]);
+        TestCase::assertSame(200, $response->status);
+        TestCase::assertSame(2, httpCount($url));
+    } finally {
+        stopTestHttpServer($server['proc']);
+    }
+});
+
+test('HTTP: POST 429 без Idempotency-Key не повторяется', static function (): void {
+    $server = startTestHttpServer();
+    $logger = new Logger('test', null, 'error');
+    $client = new HttpClient($logger, 5, 2);
+    $url = $server['base_url'] . '/rate-limit?case=' . bin2hex(random_bytes(4));
+
+    try {
+        $client->request('POST', $url, [
+            'json' => ['name' => 'test'],
+            'retries' => 2,
+            'max_retry_seconds' => 10,
+        ]);
+        TestCase::assertTrue(false, 'Ожидалось исключение 429');
+    } catch (HttpException $e) {
+        TestCase::assertSame(429, $e->status);
+        TestCase::assertSame(1, httpCount($url), 'Без ключа мутацию повторять нельзя');
+    } finally {
+        stopTestHttpServer($server['proc']);
+    }
+});
+
+test('HTTP: PATCH 429 без Idempotency-Key не повторяется', static function (): void {
+    $server = startTestHttpServer();
+    $logger = new Logger('test', null, 'error');
+    $client = new HttpClient($logger, 5, 2);
+    $url = $server['base_url'] . '/rate-limit?case=' . bin2hex(random_bytes(4));
+
+    try {
+        $client->request('PATCH', $url, [
+            'json' => ['name' => 'test'],
+            'retries' => 2,
+            'max_retry_seconds' => 10,
+        ]);
+        TestCase::assertTrue(false, 'Ожидалось исключение 429');
+    } catch (HttpException $e) {
+        TestCase::assertSame(429, $e->status);
+        TestCase::assertSame(1, httpCount($url), 'Без ключа PATCH повторять нельзя');
+    } finally {
+        stopTestHttpServer($server['proc']);
+    }
+});
+
+test('HTTP: POST 425 без Idempotency-Key не повторяется', static function (): void {
+    $server = startTestHttpServer();
+    $logger = new Logger('test', null, 'error');
+    $client = new HttpClient($logger, 5, 2);
+    $url = $server['base_url'] . '/rate-limit-425?case=' . bin2hex(random_bytes(4));
+
+    try {
+        $client->request('POST', $url, [
+            'json' => ['name' => 'test'],
+            'retries' => 2,
+            'max_retry_seconds' => 10,
+        ]);
+        TestCase::assertTrue(false, 'Ожидалось исключение 425');
+    } catch (HttpException $e) {
+        TestCase::assertSame(425, $e->status);
+        TestCase::assertSame(1, httpCount($url), 'Без ключа мутацию повторять нельзя');
+    } finally {
+        stopTestHttpServer($server['proc']);
+    }
+});
+
+test('HTTP: POST 425 с подтверждённым Idempotency-Key повторяется', static function (): void {
+    $server = startTestHttpServer();
+    $logger = new Logger('test', null, 'error');
+    $client = new HttpClient($logger, 5, 2);
+    $url = $server['base_url'] . '/rate-limit-425?case=' . bin2hex(random_bytes(4));
+
+    try {
+        $response = $client->request('POST', $url, [
+            'json' => ['name' => 'test'],
+            'retries' => 1,
+            'idempotency_supported' => true,
+            'idempotency_key' => 'confirmed-key-425',
+            'max_retry_seconds' => 10,
+        ]);
+        TestCase::assertSame(200, $response->status);
+        TestCase::assertSame(2, httpCount($url));
+    } finally {
+        stopTestHttpServer($server['proc']);
+    }
+});
+
+test('HTTP: явная гарантия API разрешает повтор POST после 429', static function (): void {
+    $server = startTestHttpServer();
+    $logger = new Logger('test', null, 'error');
+    $client = new HttpClient($logger, 5, 2);
+    $url = $server['base_url'] . '/rate-limit?case=' . bin2hex(random_bytes(4));
+
+    try {
+        $response = $client->request('POST', $url, [
+            'json' => ['name' => 'test'],
+            'retries' => 1,
+            'retry_rate_limited_mutations' => true,
             'max_retry_seconds' => 10,
         ]);
         TestCase::assertSame(200, $response->status);

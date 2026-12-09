@@ -49,6 +49,8 @@ final class Worker
             ]);
         }
 
+        $this->reconcileEventStatuses();
+
         for ($i = 0; $i < $limit; $i++) {
             try {
                 $job = $this->jobs->reserve($queue, $this->workerId, $leaseSeconds);
@@ -204,6 +206,10 @@ final class Worker
             return $result;
         }
 
+        // Сначала закрываем «зависшие» queued-события, у которых задача уже
+        // завершилась (сбой между complete() и markEventProcessed()).
+        $this->reconcileEventStatuses();
+
         foreach ($this->events->findWithoutJobs($limit) as $event) {
             $payload = json_decode((string) $event['payload'], true);
             $payload = is_array($payload) ? $payload : [];
@@ -356,6 +362,34 @@ final class Worker
         } catch (\Throwable $e) {
             $this->logger->warning('Не удалось отметить событие обработанным', [
                 'event_id' => $eventId,
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * Чинит события, оставшиеся queued после того, как связанная задача уже
+     * стала done/dead. Не удаляет необработанные события.
+     */
+    private function reconcileEventStatuses(): void
+    {
+        if ($this->events === null) {
+            return;
+        }
+
+        try {
+            $result = $this->events->reconcileJobStatuses(200);
+
+            if ($result['processed'] > 0 || $result['failed'] > 0) {
+                $this->logger->warning('Восстановлены статусы событий по завершённым задачам', [
+                    'worker_id' => $this->workerId,
+                    'processed' => $result['processed'],
+                    'failed' => $result['failed'],
+                ]);
+            }
+        } catch (\Throwable $e) {
+            $this->logger->warning('Не удалось восстановить статусы событий', [
+                'worker_id' => $this->workerId,
                 'error' => $e->getMessage(),
             ]);
         }

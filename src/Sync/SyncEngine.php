@@ -11,6 +11,7 @@ use Firmova\LastochkaB24\Lastochka\ClientInterface;
 use Firmova\LastochkaB24\Storage\Repository\CursorRepository;
 use Firmova\LastochkaB24\Storage\Repository\IdempotencyRepository;
 use Firmova\LastochkaB24\Storage\Repository\JobRepository;
+use Firmova\LastochkaB24\Storage\Repository\LockRepository;
 use Firmova\LastochkaB24\Storage\Repository\MapRepository;
 use Firmova\LastochkaB24\Storage\Repository\SyncLogRepository;
 use Firmova\LastochkaB24\Support\Clock;
@@ -49,28 +50,78 @@ final class SyncEngine
     /**
      * Сериализует синхронизацию одной сущности между процессами.
      *
+     * Колбэк получает функцию продления TTL. Её нужно вызывать между
+     * длительными внешними операциями: один HTTP-вызов ограничен таймаутом,
+     * а серия вызовов может превысить TTL блокировки.
+     *
      * @template T
-     * @param callable(): T $callback
+     * @param callable(callable(): bool): T $callback
      * @return T
      */
     private function withEntityLock(string $name, callable $callback): mixed
     {
         if ($this->locks === null) {
-            return $callback();
+            return $callback(static fn (): bool => true);
         }
 
         $owner = (gethostname() ?: 'host') . ':' . getmypid() . ':' . bin2hex(random_bytes(4));
-        $ttl = max(5, (int) $this->config->get('sync.lock_ttl_seconds', 600));
+        // Не даём настроить TTL меньше одного HTTP-таймаута: иначе блокировка
+        // могла бы истечь прямо во время внешнего вызова.
+        $ttl = max(60, (int) $this->config->get('sync.lock_ttl_seconds', 600));
 
         if (!$this->locks->acquire($name, $owner, $ttl)) {
             throw new SyncException('Сущность уже синхронизируется другим процессом: ' . $name);
         }
 
+        $touch = function () use ($name, $owner, $ttl): bool {
+            return $this->locks->renew($name, $owner, $ttl);
+        };
+
         try {
-            return $callback();
+            $result = $callback($touch);
+
+            // Перед возвратом убеждаемся, что блокировка всё ещё наша.
+            // release() ограничен owner, поэтому чужую блокировку не удалит.
+            if (!$touch()) {
+                throw new SyncException('Блокировка синхронизации потеряна: ' . $name);
+            }
+
+            return $result;
         } finally {
             $this->locks->release($name, $owner);
         }
+    }
+
+    /**
+     * @param callable(): bool|null $touch
+     */
+    private function renewLock(?callable $touch): void
+    {
+        if ($touch !== null && !$touch()) {
+            throw new SyncException('Блокировка синхронизации потеряна');
+        }
+    }
+
+    /**
+     * Каноническое имя блокировки: B24 ID, если он известен, иначе Lastochka
+     * ID. Для события «Ласточки» B24 ID берётся из карты ID или external_id,
+     * поэтому встречные синхронизации одной сущности используют одну запись
+     * sync_locks.
+     */
+    private function entityLockName(string $type, ?string $b24Id, ?string $lastochkaId): string
+    {
+        $b24Id = $b24Id !== null && $b24Id !== '' ? $b24Id : null;
+        $lastochkaId = $lastochkaId !== null && $lastochkaId !== '' ? $lastochkaId : null;
+
+        if ($b24Id === null && $lastochkaId !== null) {
+            $map = $this->map->findByLastochka($type, $lastochkaId);
+
+            if ($map !== null && !empty($map['b24_id'])) {
+                $b24Id = (string) $map['b24_id'];
+            }
+        }
+
+        return LockRepository::entityName($type, $b24Id, $lastochkaId);
     }
 
     /**
@@ -215,23 +266,25 @@ final class SyncEngine
     public function syncFromB24(string $type, string $id, ?string $correlationId = null): array
     {
         return $this->withEntityLock(
-            'b24:' . $type . ':' . $id,
-            fn (): array => $this->doSyncFromB24($type, $id, $correlationId)
+            $this->entityLockName($type, $id, null),
+            fn (callable $touch): array => $this->doSyncFromB24($type, $id, $correlationId, $touch)
         );
     }
 
     /**
      * @return array{status: string, action?: string, lastochka_id?: string, reason?: string}
      */
-    private function doSyncFromB24(string $type, string $id, ?string $correlationId = null): array
+    private function doSyncFromB24(string $type, string $id, ?string $correlationId = null, ?callable $touch = null): array
     {
         $correlationId ??= Uuid::v4();
+        $this->renewLock($touch);
 
         if (!$this->enabled($type) || !$this->allowed($type, 'b24')) {
             return $this->skip($type, $id, null, 'b24_to_lastochka', 'direction_off', $correlationId);
         }
 
         $raw = $this->b24->fetch($type, $id);
+        $this->renewLock($touch);
 
         if ($raw === null) {
             $this->log->add($correlationId, 'b24_to_lastochka', $type, $id, null, 'fetch', 'skipped', 'Сущность не найдена в Битрикс24');
@@ -265,6 +318,8 @@ final class SyncEngine
         $existingRaw = null;
 
         if (is_string($lastochkaId) && $lastochkaId !== '') {
+            $this->renewLock($touch);
+
             try {
                 $existingRaw = $this->lastochka->get($resource, $lastochkaId);
             } catch (ApiException $e) {
@@ -277,6 +332,7 @@ final class SyncEngine
         }
 
         if ($lastochkaId === null || $lastochkaId === '') {
+            $this->renewLock($touch);
             $found = $this->findInLastochka($type, $canonical);
 
             if ($found !== null) {
@@ -310,6 +366,7 @@ final class SyncEngine
                     'operation' => 'update',
                 ]);
             } else {
+                $this->renewLock($touch);
                 $result = $this->lastochka->update($resource, $lastochkaId, $payload, $idempotencyKey);
                 $this->safeIdempotencyPut($idempotencyKey, $result);
             }
@@ -331,6 +388,7 @@ final class SyncEngine
                 ]);
             } else {
                 try {
+                    $this->renewLock($touch);
                     $result = $this->lastochka->create($resource, $payload, $idempotencyKey);
                     $this->safeIdempotencyPut($idempotencyKey, $result);
                 } catch (ApiException $e) {
@@ -369,6 +427,7 @@ final class SyncEngine
 
         $sentHash = Schema::hash($type, $merged);
 
+        $this->renewLock($touch);
         $this->map->upsert($type, $id, $lastochkaId, $hash, $sentHash, 'b24_to_lastochka');
         $this->log->add($correlationId, 'b24_to_lastochka', $type, $id, $lastochkaId, $action, 'ok');
 
@@ -387,17 +446,6 @@ final class SyncEngine
      */
     public function syncFromLastochka(string $type, string $id, ?string $correlationId = null, ?string $action = null, ?int $version = null): array
     {
-        return $this->withEntityLock(
-            'lastochka:' . $type . ':' . $id,
-            fn (): array => $this->doSyncFromLastochka($type, $id, $correlationId, $action, $version)
-        );
-    }
-
-    /**
-     * @return array{status: string, action?: string, b24_id?: string, reason?: string}
-     */
-    private function doSyncFromLastochka(string $type, string $id, ?string $correlationId = null, ?string $action = null, ?int $version = null): array
-    {
         $correlationId ??= Uuid::v4();
 
         if (!$this->enabled($type) || !$this->allowed($type, 'lastochka')) {
@@ -414,6 +462,9 @@ final class SyncEngine
 
         $resource = $this->mapper->resource($type, 'lastochka');
 
+        // GET безопасен и не требует блокировки. Он выполняется до её захвата,
+        // чтобы по external_id определить канонический B24 ID и взять ту же
+        // блокировку, что и встречная синхронизация B24 → «Ласточка».
         try {
             $raw = $this->lastochka->get($resource, $id);
         } catch (ApiException $e) {
@@ -427,8 +478,20 @@ final class SyncEngine
         }
 
         $canonical = $this->mapper->toCanonical($type, $raw, 'lastochka');
+        $b24Hint = isset($canonical['b24Id']) ? (string) $canonical['b24Id'] : null;
 
-        return $this->syncLastochkaCanonical($type, $id, $canonical, $correlationId, $action, $version);
+        return $this->withEntityLock(
+            $this->entityLockName($type, $b24Hint, $id),
+            fn (callable $touch): array => $this->syncLastochkaCanonical(
+                $type,
+                $id,
+                $canonical,
+                $correlationId,
+                $action,
+                $version,
+                $touch
+            )
+        );
     }
 
     /**
@@ -445,9 +508,19 @@ final class SyncEngine
             return $this->doSyncFromLastochkaPayload($type, $payload, $correlationId, $action, $version);
         }
 
+        $canonical = $this->mapper->toCanonical($type, $payload, 'lastochka');
+        $b24Hint = isset($canonical['b24Id']) ? (string) $canonical['b24Id'] : null;
+
         return $this->withEntityLock(
-            'lastochka:' . $type . ':' . (string) $id,
-            fn (): array => $this->doSyncFromLastochkaPayload($type, $payload, $correlationId, $action, $version)
+            $this->entityLockName($type, $b24Hint, (string) $id),
+            fn (callable $touch): array => $this->doSyncFromLastochkaPayload(
+                $type,
+                $payload,
+                $correlationId,
+                $action,
+                $version,
+                $touch
+            )
         );
     }
 
@@ -455,9 +528,10 @@ final class SyncEngine
      * @param array<string, mixed> $payload
      * @return array{status: string, action?: string, b24_id?: string, reason?: string}
      */
-    private function doSyncFromLastochkaPayload(string $type, array $payload, ?string $correlationId = null, ?string $action = null, ?int $version = null): array
+    private function doSyncFromLastochkaPayload(string $type, array $payload, ?string $correlationId = null, ?string $action = null, ?int $version = null, ?callable $touch = null): array
     {
         $correlationId ??= Uuid::v4();
+        $this->renewLock($touch);
 
         if (!$this->enabled($type) || !$this->allowed($type, 'lastochka')) {
             return $this->skip($type, null, null, 'lastochka_to_b24', 'direction_off', $correlationId);
@@ -478,15 +552,23 @@ final class SyncEngine
             throw new SyncException("В payload «Ласточки» нет ID для {$type}");
         }
 
-        return $this->syncLastochkaCanonical($type, $id, $canonical, $correlationId, $action, $version);
+        return $this->syncLastochkaCanonical($type, $id, $canonical, $correlationId, $action, $version, $touch);
     }
 
     /**
      * @param array<string, mixed> $canonical
      * @return array{status: string, action?: string, b24_id?: string, reason?: string}
      */
-    private function syncLastochkaCanonical(string $type, string $id, array $canonical, string $correlationId, ?string $action = null, ?int $version = null): array
-    {
+    private function syncLastochkaCanonical(
+        string $type,
+        string $id,
+        array $canonical,
+        string $correlationId,
+        ?string $action = null,
+        ?int $version = null,
+        ?callable $touch = null
+    ): array {
+        $this->renewLock($touch);
         $canonical = $this->enrichLinks($type, $canonical, 'lastochka');
         $canonical = $this->ensureLinkedEntities($type, $canonical, 'lastochka', $correlationId);
         $canonical = $this->normalizeRequired($type, $canonical);
@@ -536,10 +618,12 @@ final class SyncEngine
         }
 
         if (is_string($b24Id) && $b24Id !== '') {
+            $this->renewLock($touch);
             $existingRaw = $this->b24->fetch($type, $b24Id);
         }
 
         if ($existingRaw === null) {
+            $this->renewLock($touch);
             $found = $this->findInB24($type, $canonical);
 
             if ($found !== null) {
@@ -555,7 +639,7 @@ final class SyncEngine
         }
 
         if ($existingRaw !== null && $b24Id !== null && $b24Id !== '') {
-            return $this->updateB24FromLastochka($type, $b24Id, $existingRaw, $canonical, $id, $correlationId, $hash, $version);
+            return $this->updateB24FromLastochka($type, $b24Id, $existingRaw, $canonical, $id, $correlationId, $hash, $version, $touch);
         }
 
         if (!$this->canCreate($type, 'lastochka')) {
@@ -564,7 +648,7 @@ final class SyncEngine
             return ['status' => 'skipped', 'reason' => 'create_not_allowed'];
         }
 
-        return $this->createB24FromLastochka($type, $canonical, $id, $correlationId, $hash, $version);
+        return $this->createB24FromLastochka($type, $canonical, $id, $correlationId, $hash, $version, $touch);
     }
 
     /**
@@ -580,7 +664,8 @@ final class SyncEngine
         string $lastochkaId,
         string $correlationId,
         string $hash,
-        ?int $version = null
+        ?int $version = null,
+        ?callable $touch = null
     ): array {
         $existing = $this->mapper->toCanonical($type, $existingRaw, 'b24');
         $existing = $this->enrichLinks($type, $existing, 'b24');
@@ -589,10 +674,12 @@ final class SyncEngine
         $this->logConflicts($correlationId, $type, $b24Id, $lastochkaId, $resolution['conflicts'], 'lastochka');
         $fields = $this->mapper->fromCanonical($type, $merged, 'b24');
 
+        $this->renewLock($touch);
         $this->b24->update($type, $b24Id, $fields);
 
         $sentHash = Schema::hash($type, $merged);
 
+        $this->renewLock($touch);
         $this->map->upsert($type, $b24Id, $lastochkaId, $sentHash, $hash, 'lastochka_to_b24', $version);
         $this->log->add($correlationId, 'lastochka_to_b24', $type, $b24Id, $lastochkaId, 'updated', 'ok');
 
@@ -615,12 +702,14 @@ final class SyncEngine
         string $lastochkaId,
         string $correlationId,
         string $hash,
-        ?int $version = null
+        ?int $version = null,
+        ?callable $touch = null
     ): array {
         $fields = $this->mapper->fromCanonical($type, $canonical, 'b24');
         $fields = $this->ensureB24Fields($type, $fields, $canonical);
 
         try {
+            $this->renewLock($touch);
             $b24Id = $this->b24->create($type, $fields);
         } catch (RestException $e) {
             if (!$e->isAmbiguous()) {
@@ -632,6 +721,7 @@ final class SyncEngine
                 'lastochka_id' => $lastochkaId,
             ]);
 
+            $this->renewLock($touch);
             $found = $this->findInB24($type, $canonical);
 
             if ($found === null) {
@@ -645,6 +735,7 @@ final class SyncEngine
         }
 
         if ($b24Id === '') {
+            $this->renewLock($touch);
             $found = $this->findInB24($type, $canonical);
 
             if ($found === null) {
@@ -658,6 +749,7 @@ final class SyncEngine
 
         $sentHash = Schema::hash($type, $canonical);
 
+        $this->renewLock($touch);
         $this->map->upsert($type, $b24Id, $lastochkaId, $sentHash, $hash, 'lastochka_to_b24', $version);
         $this->log->add($correlationId, 'lastochka_to_b24', $type, $b24Id, $lastochkaId, 'created', 'ok');
 
@@ -675,7 +767,7 @@ final class SyncEngine
         try {
             return $this->withEntityLock(
                 'pull:b24:' . $type,
-                fn (): int => $this->doPullB24($type, $since, $limit)
+                fn (callable $touch): int => $this->doPullB24($type, $since, $limit, $touch)
             );
         } catch (SyncException $e) {
             if ($this->isLockBusy($e)) {
@@ -688,8 +780,10 @@ final class SyncEngine
         }
     }
 
-    private function doPullB24(string $type, ?string $since = null, ?int $limit = null): int
+    private function doPullB24(string $type, ?string $since = null, ?int $limit = null, ?callable $touch = null): int
     {
+        $this->renewLock($touch);
+
         if (!$this->enabled($type) || !$this->allowed($type, 'b24')) {
             return 0;
         }
@@ -712,6 +806,7 @@ final class SyncEngine
         $effectiveSince = $cursorDate;
         $afterId = $cursorId;
 
+        $this->renewLock($touch);
         $items = $this->b24->listChanged(
             $type,
             $effectiveSince,
@@ -725,6 +820,7 @@ final class SyncEngine
         $count = 0;
 
         foreach ($items as $item) {
+            $this->renewLock($touch);
             $id = $item['ID'] ?? $item['id'] ?? null;
 
             if ($id === null || $id === '') {
@@ -777,7 +873,7 @@ final class SyncEngine
         try {
             return $this->withEntityLock(
                 'pull:lastochka:' . $type,
-                fn (): int => $this->doPullLastochka($type, $cursor, $limit)
+                fn (callable $touch): int => $this->doPullLastochka($type, $cursor, $limit, $touch)
             );
         } catch (SyncException $e) {
             if ($this->isLockBusy($e)) {
@@ -790,8 +886,10 @@ final class SyncEngine
         }
     }
 
-    private function doPullLastochka(string $type, ?string $cursor = null, ?int $limit = null): int
+    private function doPullLastochka(string $type, ?string $cursor = null, ?int $limit = null, ?callable $touch = null): int
     {
+        $this->renewLock($touch);
+
         if (!$this->enabled($type) || !$this->allowed($type, 'lastochka')) {
             return 0;
         }
@@ -801,11 +899,13 @@ final class SyncEngine
         $limit ??= (int) $this->config->get('sync.batch_size', 100);
 
         $resource = $this->mapper->resource($type, 'lastochka');
+        $this->renewLock($touch);
         $result = $this->lastochka->changes($resource, $cursor, $limit);
         $count = 0;
         $maxUpdatedAt = $cursor;
 
         foreach ($result['items'] as $item) {
+            $this->renewLock($touch);
             $id = $item['id'] ?? null;
 
             if ($id === null || $id === '') {

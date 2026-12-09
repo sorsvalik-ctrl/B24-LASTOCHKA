@@ -18,6 +18,24 @@ final class LockRepository
     {
     }
 
+    /**
+     * Единое имя блокировки для одной и той же связанной сущности независимо
+     * от того, с какой стороны пришла синхронизация. B24 ID — канонический
+     * ключ, потому что он стабилен и присутствует в карте ID.
+     */
+    public static function entityName(string $entityType, ?string $b24Id, ?string $lastochkaId): string
+    {
+        if ($b24Id !== null && $b24Id !== '') {
+            return 'entity:' . $entityType . ':b24:' . $b24Id;
+        }
+
+        if ($lastochkaId !== null && $lastochkaId !== '') {
+            return 'entity:' . $entityType . ':lastochka:' . $lastochkaId;
+        }
+
+        return 'entity:' . $entityType;
+    }
+
     public function acquire(string $name, string $owner, int $ttlSeconds = 120): bool
     {
         $now = Clock::now();
@@ -71,8 +89,34 @@ final class LockRepository
         });
     }
 
+    /**
+     * Продлевает TTL блокировки, только если владелец не изменился.
+     * Просроченную блокировку не «воскрешаем»: её мог уже перехватить
+     * другой процесс.
+     */
+    public function renew(string $name, string $owner, int $ttlSeconds = 120): bool
+    {
+        $now = Clock::now();
+        $expiresAt = Clock::plusSeconds(max(5, $ttlSeconds));
+
+        return $this->db->execute(
+            'UPDATE sync_locks
+             SET expires_at = :expires_at, updated_at = :updated_at
+             WHERE name = :name AND owner = :owner AND expires_at >= :now',
+            [
+                'expires_at' => $expiresAt,
+                'updated_at' => $now,
+                'name' => $name,
+                'owner' => $owner,
+                'now' => $now,
+            ]
+        )->rowCount() > 0;
+    }
+
     public function release(string $name, string $owner): void
     {
+        // Освобождать можно только свою блокировку. Старый владелец не должен
+        // удалить блокировку, которую уже перехватил новый процесс.
         $this->db->execute(
             'DELETE FROM sync_locks WHERE name = :name AND owner = :owner',
             ['name' => $name, 'owner' => $owner]
