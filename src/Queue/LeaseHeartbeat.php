@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Firmova\LastochkaB24\Queue;
 
+use Firmova\LastochkaB24\Storage\Repository\InvalidLeaseTokenException;
 use Firmova\LastochkaB24\Storage\Repository\JobRepository;
 use Firmova\LastochkaB24\Support\Logger;
 
@@ -44,6 +45,10 @@ final class LeaseHeartbeat
         private readonly Logger $logger,
         ?array $capabilities = null
     ) {
+        if (trim($leaseToken) === '') {
+            throw new InvalidLeaseTokenException('LeaseHeartbeat требует непустой lease_token');
+        }
+
         $this->capabilities = $capabilities ?? [];
     }
 

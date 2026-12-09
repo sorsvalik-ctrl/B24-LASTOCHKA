@@ -74,7 +74,8 @@ test('Очередь: старый воркер не может завершит
     $jobs = new JobRepository($db);
 
     $id = $jobs->push('test.job', []);
-    $jobs->reserve('default', 'worker-1', 60);
+    $job = $jobs->reserve('default', 'worker-1', 60);
+    TestCase::assertNotNull($job);
 
     $db->execute(
         'UPDATE jobs SET locked_until = :past WHERE id = :id',
@@ -83,8 +84,8 @@ test('Очередь: старый воркер не может завершит
 
     $jobs->reclaimExpired();
 
-    TestCase::assertFalse($jobs->complete($id, 'worker-1'));
-    TestCase::assertSame('stale', $jobs->fail($id, 'поздняя ошибка', null, 'worker-1'));
+    TestCase::assertFalse($jobs->complete($id, 'worker-1', (string) $job['lease_token']));
+    TestCase::assertSame('stale', $jobs->fail($id, 'поздняя ошибка', null, 'worker-1', (string) $job['lease_token']));
 
     $row = $db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
     TestCase::assertSame('pending', $row['status']);

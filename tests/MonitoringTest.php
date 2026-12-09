@@ -20,8 +20,9 @@ test('Мониторинг: видит события без задач и DLQ',
     $events->store('b24', 'orphan-1', 'ONCRMCOMPANYUPDATE', 'counterparty', '1', []);
 
     $deadId = $jobs->push('b24.entity.sync', ['entity_type' => 'counterparty', 'entity_id' => '2'], null, 1);
-    $jobs->reserve();
-    $jobs->fail($deadId, 'ошибка');
+    $deadJob = $jobs->reserve();
+    TestCase::assertNotNull($deadJob);
+    $jobs->fail($deadId, 'ошибка', null, (string) $deadJob['locked_by'], (string) $deadJob['lease_token']);
 
     $syncLog->add('corr-1', 'b24_to_lastochka', 'counterparty', '1', 'LO-1', 'updated', 'ok');
     $syncLog->add('corr-2', 'b24_to_lastochka', 'counterparty', '1', 'LO-1', 'updated', 'error', 'temporary');

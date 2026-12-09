@@ -19,6 +19,7 @@ use Firmova\LastochkaB24\Support\CompositeCursor;
 use Firmova\LastochkaB24\Support\Config;
 use Firmova\LastochkaB24\Support\DateWindow;
 use Firmova\LastochkaB24\Support\Logger;
+use Firmova\LastochkaB24\Support\RetryBudget;
 use Firmova\LastochkaB24\Support\Uuid;
 
 /**
@@ -50,9 +51,11 @@ final class SyncEngine
     /**
      * Сериализует синхронизацию одной сущности между процессами.
      *
-     * Колбэк получает функцию продления TTL. Её нужно вызывать между
-     * длительными внешними операциями: один HTTP-вызов ограничен таймаутом,
-     * а серия вызовов может превысить TTL блокировки.
+     * Колбэк получает функцию продления/проверки владения. Её нужно вызывать
+     * до и после каждой длительной внешней операции. Дополнительно
+     * EntityLockGuard независимо продлевает блокировку, поэтому серия
+     * вызовов и вложенная синхронизация связанной сущности не приводят к
+     * истечению TTL.
      *
      * @template T
      * @param callable(callable(): bool): T $callback
@@ -65,14 +68,19 @@ final class SyncEngine
         }
 
         $owner = (gethostname() ?: 'host') . ':' . getmypid() . ':' . bin2hex(random_bytes(4));
-        $ttl = $this->lockTtlSeconds();
+        $ttl = RetryBudget::lockTtlSeconds($this->config);
 
         if (!$this->locks->acquire($name, $owner, $ttl)) {
             throw new SyncException('Сущность уже синхронизируется другим процессом: ' . $name);
         }
 
-        $touch = function () use ($name, $owner, $ttl): bool {
-            return $this->locks->renew($name, $owner, $ttl);
+        $guard = new EntityLockGuard($this->locks, $name, $owner, $ttl, $this->logger);
+        $guard->start();
+
+        $touch = static function () use ($guard): bool {
+            $guard->checkpoint();
+
+            return true;
         };
 
         try {
@@ -80,13 +88,12 @@ final class SyncEngine
 
             // Перед возвратом убеждаемся, что блокировка всё ещё наша.
             // release() ограничен owner, поэтому чужую блокировку не удалит.
-            if (!$touch()) {
-                throw new SyncException('Блокировка синхронизации потеряна: ' . $name);
-            }
+            $touch();
 
             return $result;
         } finally {
-            $this->locks->release($name, $owner);
+            $guard->stop();
+            $guard->release();
         }
     }
 
@@ -96,31 +103,8 @@ final class SyncEngine
     private function renewLock(?callable $touch): void
     {
         if ($touch !== null && !$touch()) {
-            throw new SyncException('Блокировка синхронизации потеряна');
+            throw new LockLostException('Блокировка синхронизации потеряна');
         }
-    }
-
-    /**
-     * TTL блокировки должен переживать один самый долгий внешний запрос:
-     * бюджет повторов HttpClient плюс финальный таймаут. Иначе другой процесс
-     * успеет захватить блокировку, пока первый ещё ждёт ответ API.
-     */
-    private function lockTtlSeconds(): int
-    {
-        $configured = max(1, (int) $this->config->get('sync.lock_ttl_seconds', 600));
-        $retryBudget = max(1, (int) $this->config->get('http.max_retry_seconds', 60));
-        $requestTimeout = max(
-            1,
-            (int) $this->config->get('http.timeout', 20),
-            (int) $this->config->get('http.connect_timeout', 10),
-            (int) $this->config->get('lastochka.timeout', 20),
-            (int) $this->config->get('b24.timeout', 30)
-        );
-
-        // 30 секунд запаса на доставку ответа, обработку и renew().
-        $safeMinimum = $retryBudget + $requestTimeout + 30;
-
-        return max(60, $configured, $safeMinimum);
     }
 
     /**
@@ -324,7 +308,7 @@ final class SyncEngine
 
         $canonical = $this->mapper->toCanonical($type, $raw, 'b24');
         $canonical = $this->enrichLinks($type, $canonical, 'b24');
-        $canonical = $this->ensureLinkedEntities($type, $canonical, 'b24', $correlationId);
+        $canonical = $this->ensureLinkedEntities($type, $canonical, 'b24', $correlationId, $touch);
         $canonical = $this->normalizeRequired($type, $canonical);
         $this->assertValid($type, $canonical);
 
@@ -359,7 +343,7 @@ final class SyncEngine
 
         if ($lastochkaId === null || $lastochkaId === '') {
             $this->renewLock($touch);
-            $found = $this->findInLastochka($type, $canonical);
+            $found = $this->findInLastochka($type, $canonical, $touch);
 
             if ($found !== null) {
                 $lastochkaId = (string) ($found['id'] ?? '');
@@ -432,7 +416,7 @@ final class SyncEngine
                         'b24_id' => $id,
                     ]);
 
-                    $found = $this->findInLastochka($type, $canonical);
+                    $found = $this->findInLastochka($type, $canonical, $touch);
 
                     if ($found === null) {
                         throw new AmbiguousCreateException(
@@ -608,7 +592,7 @@ final class SyncEngine
     ): array {
         $this->renewLock($touch);
         $canonical = $this->enrichLinks($type, $canonical, 'lastochka');
-        $canonical = $this->ensureLinkedEntities($type, $canonical, 'lastochka', $correlationId);
+        $canonical = $this->ensureLinkedEntities($type, $canonical, 'lastochka', $correlationId, $touch);
         $canonical = $this->normalizeRequired($type, $canonical);
         $this->assertValid($type, $canonical);
 
@@ -663,7 +647,7 @@ final class SyncEngine
 
         if ($existingRaw === null) {
             $this->renewLock($touch);
-            $found = $this->findInB24($type, $canonical);
+            $found = $this->findInB24($type, $canonical, $touch);
 
             if ($found !== null) {
                 $b24Id = (string) ($found['ID'] ?? $found['id'] ?? '');
@@ -761,7 +745,7 @@ final class SyncEngine
             ]);
 
             $this->renewLock($touch);
-            $found = $this->findInB24($type, $canonical);
+            $found = $this->findInB24($type, $canonical, $touch);
 
             if ($found === null) {
                 throw new AmbiguousCreateException(
@@ -775,7 +759,7 @@ final class SyncEngine
 
         if ($b24Id === '') {
             $this->renewLock($touch);
-            $found = $this->findInB24($type, $canonical);
+            $found = $this->findInB24($type, $canonical, $touch);
 
             if ($found === null) {
                 throw new AmbiguousCreateException(
@@ -1022,8 +1006,13 @@ final class SyncEngine
      * @param array<string, mixed> $canonical
      * @return array<string, mixed>
      */
-    private function ensureLinkedEntities(string $type, array $canonical, string $source, string $correlationId): array
-    {
+    private function ensureLinkedEntities(
+        string $type,
+        array $canonical,
+        string $source,
+        string $correlationId,
+        ?callable $touch = null
+    ): array {
         $link = null;
 
         if ($type === EntityType::SHIPMENT) {
@@ -1043,11 +1032,19 @@ final class SyncEngine
         }
 
         try {
+            $this->renewLock($touch);
+
             if ($source === 'b24') {
                 $this->syncFromB24(EntityType::COUNTERPARTY, (string) $canonical[$link['field']], $correlationId);
             } else {
                 $this->syncFromLastochka(EntityType::COUNTERPARTY, (string) $canonical[$link['field']], $correlationId);
             }
+
+            $this->renewLock($touch);
+        } catch (LockLostException $e) {
+            // Потеря родительской блокировки — не «второстепенная» ошибка
+            // связанной сущности: продолжать мутации нельзя.
+            throw $e;
         } catch (\Throwable $e) {
             $this->logger->warning('Не удалось предварительно синхронизировать связанную компанию', [
                 'entity_type' => $type,
@@ -1117,7 +1114,7 @@ final class SyncEngine
      * @param array<string, mixed> $canonical
      * @return array<string, mixed>|null
      */
-    private function findInLastochka(string $type, array $canonical): ?array
+    private function findInLastochka(string $type, array $canonical, ?callable $touch = null): ?array
     {
         $resource = $this->mapper->resource($type, 'lastochka');
         $queries = [];
@@ -1139,7 +1136,11 @@ final class SyncEngine
 
         foreach ($queries as $query) {
             try {
+                $this->renewLock($touch);
                 $result = $this->lastochka->list($resource, $query + ['limit' => 5]);
+                $this->renewLock($touch);
+            } catch (LockLostException $e) {
+                throw $e;
             } catch (\Throwable $e) {
                 $this->logger->warning('Не удалось выполнить поиск в «Ласточке»', [
                     'entity_type' => $type,
@@ -1172,10 +1173,12 @@ final class SyncEngine
      * @param array<string, mixed> $canonical
      * @return array<string, mixed>|null
      */
-    private function findInB24(string $type, array $canonical): ?array
+    private function findInB24(string $type, array $canonical, ?callable $touch = null): ?array
     {
         if (!empty($canonical['b24Id'])) {
+            $this->renewLock($touch);
             $found = $this->b24->fetch($type, (string) $canonical['b24Id']);
+            $this->renewLock($touch);
 
             if ($found !== null) {
                 return $found;
@@ -1217,7 +1220,9 @@ final class SyncEngine
             return null;
         }
 
+        $this->renewLock($touch);
         $found = $this->b24->findByFields($type, $criteria);
+        $this->renewLock($touch);
 
         if ($found !== null) {
             return $found;
@@ -1226,7 +1231,9 @@ final class SyncEngine
         // Если API не умеет AND по всем полям или часть полей пустая,
         // пробуем стабильные маркеры по отдельности.
         foreach ($criteria as $field => $value) {
+            $this->renewLock($touch);
             $found = $this->b24->findByFields($type, [$field => $value]);
+            $this->renewLock($touch);
 
             if ($found !== null) {
                 return $found;

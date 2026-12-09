@@ -9,6 +9,7 @@ use Firmova\LastochkaB24\Support\HttpException;
 use Firmova\LastochkaB24\Support\HttpResponse;
 use Firmova\LastochkaB24\Support\Logger;
 use Firmova\LastochkaB24\Support\RateLimiter;
+use Firmova\LastochkaB24\Support\RetryBudget;
 
 /**
  * Клиент REST API Битрикс24 через входящий вебхук.
@@ -16,10 +17,23 @@ use Firmova\LastochkaB24\Support\RateLimiter;
  * Облачный Битрикс24 ограничивает частоту запросов (ориентир — 2 запроса/сек
  * на пользователя), поэтому между вызовами выдерживается пауза, а массовые
  * операции выполняются через batch.
+ *
+ * Битрикс24 умеет возвращать лимит как HTTP 429 (обрабатывает HttpClient) и
+ * как HTTP 200 с `error: QUERY_LIMIT_EXCEEDED` в теле. Второй случай требует
+ * внешнего цикла повторов. Этот цикл имеет собственный жёсткий бюджет:
+ * задержка не может выйти за оставшееся время, а вложенный HttpClient
+ * получает только остаток бюджета. Поэтому один `call()` ограничен
+ * `max_retry_seconds + timeout` (см. RetryBudget::restCallMaxSeconds()).
  */
 final class RestClient
 {
     private float $lastCallAt = 0.0;
+
+    /** @var callable(float): void */
+    private $sleeper;
+
+    /** @var callable(): float */
+    private $clock;
 
     public function __construct(
         private readonly string $baseUrl,
@@ -27,8 +41,18 @@ final class RestClient
         private readonly Logger $logger,
         private readonly float $minIntervalSeconds = 0.55,
         private readonly ?RateLimiter $rateLimiter = null,
-        private readonly int $timeoutSeconds = 30
+        private readonly int $timeoutSeconds = 30,
+        private readonly int $maxRetrySeconds = 60,
+        private readonly int $maxAttempts = 3,
+        ?callable $sleeper = null,
+        ?callable $clock = null
     ) {
+        $this->sleeper = $sleeper ?? static function (float $seconds): void {
+            if ($seconds > 0) {
+                usleep((int) round($seconds * 1_000_000));
+            }
+        };
+        $this->clock = $clock ?? static fn (): float => microtime(true);
     }
 
     /**
@@ -37,19 +61,30 @@ final class RestClient
      */
     public function call(string $method, array $params = []): array
     {
-        $maxAttempts = 3;
+        $maxAttempts = max(1, $this->maxAttempts);
+        $budget = max(1, $this->maxRetrySeconds);
+        $deadline = $this->now() + $budget;
         $url = rtrim($this->baseUrl, '/') . '/' . ltrim($method, '/') . '.json';
+        $lastError = null;
 
         for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
+            if ($attempt > 1 && $this->now() >= $deadline) {
+                break;
+            }
+
             $this->throttle();
 
             try {
+                $remaining = max(1, (int) ceil($deadline - $this->now()));
+
                 $response = $this->http->request('POST', $url, [
                     'json' => $params === [] ? new \stdClass() : $params,
                     'timeout' => max(1, $this->timeoutSeconds),
                     // REST Битрикс24 всегда POST, поэтому тип операции
                     // определяется именем метода, а не HTTP-глаголом.
                     'retry_mode' => $this->isReadOnlyMethod($method) ? 'safe' : 'none',
+                    // Вложенные повторы не должны выходить за общий бюджет.
+                    'max_retry_seconds' => $remaining,
                 ]);
             } catch (HttpException $e) {
                 $this->logger->error('Ошибка HTTP при вызове метода Битрикс24', [
@@ -76,9 +111,22 @@ final class RestClient
             if (isset($data['error'])) {
                 $error = (string) $data['error'];
                 $description = (string) ($data['error_description'] ?? '');
+                $lastError = new RestException(
+                    "Битрикс24: {$error}" . ($description !== '' ? " — {$description}" : ''),
+                    $error,
+                    $description,
+                    $response->status
+                );
 
                 if ($this->isRateLimitError($error) && $attempt < $maxAttempts) {
                     $delay = $this->rateLimitDelay($response, $attempt);
+                    $remaining = $deadline - $this->now();
+
+                    // Длинный Retry-After не должен «съедать» бюджет и
+                    // удерживать entity lock дольше согласованного TTL.
+                    if ($remaining <= 0 || $delay >= $remaining) {
+                        throw $lastError;
+                    }
 
                     $this->logger->warning('Битрикс24: превышен лимит запросов, пауза', [
                         'method' => $method,
@@ -87,7 +135,7 @@ final class RestClient
                         'delay' => $delay,
                     ]);
 
-                    sleep($delay);
+                    $this->sleep($delay);
 
                     continue;
                 }
@@ -98,18 +146,13 @@ final class RestClient
                     'description' => $description,
                 ]);
 
-                throw new RestException(
-                    "Битрикс24: {$error}" . ($description !== '' ? " — {$description}" : ''),
-                    $error,
-                    $description,
-                    $response->status
-                );
+                throw $lastError;
             }
 
             return $data;
         }
 
-        throw new RestException(
+        throw $lastError ?? new RestException(
             "Битрикс24: превышен лимит запросов на метод {$method}",
             'QUERY_LIMIT_EXCEEDED'
         );
@@ -214,6 +257,19 @@ final class RestClient
         }
     }
 
+    /**
+     * Верхняя граница одного вызова с учётом внешних повторов.
+     */
+    public function maxCallSeconds(): int
+    {
+        return RetryBudget::restCallMaxSeconds(
+            $this->timeoutSeconds,
+            $this->maxRetrySeconds,
+            $this->maxAttempts,
+            (int) round($this->minIntervalSeconds * 1000)
+        );
+    }
+
     private function isReadOnlyMethod(string $method): bool
     {
         $method = strtolower($method);
@@ -238,8 +294,18 @@ final class RestClient
     {
         $retryAfter = $response->header('retry-after');
 
-        if ($retryAfter !== null && ctype_digit($retryAfter)) {
-            return min(60, max(1, (int) $retryAfter));
+        if ($retryAfter !== null && trim($retryAfter) !== '') {
+            $retryAfter = trim($retryAfter);
+
+            if (ctype_digit($retryAfter)) {
+                return min(60, max(1, (int) $retryAfter));
+            }
+
+            $timestamp = strtotime($retryAfter);
+
+            if ($timestamp !== false) {
+                return min(60, max(1, $timestamp - time()));
+            }
         }
 
         return min(10, max(1, 2 ** ($attempt - 1)));
@@ -257,13 +323,27 @@ final class RestClient
             return;
         }
 
-        $elapsed = microtime(true) - $this->lastCallAt;
+        $elapsed = $this->now() - $this->lastCallAt;
         $wait = $this->minIntervalSeconds - $elapsed;
 
         if ($wait > 0) {
-            usleep((int) ($wait * 1_000_000));
+            $this->sleep($wait);
         }
 
-        $this->lastCallAt = microtime(true);
+        $this->lastCallAt = $this->now();
+    }
+
+    private function sleep(float $seconds): void
+    {
+        if ($seconds <= 0) {
+            return;
+        }
+
+        ($this->sleeper)($seconds);
+    }
+
+    private function now(): float
+    {
+        return ($this->clock)();
     }
 }

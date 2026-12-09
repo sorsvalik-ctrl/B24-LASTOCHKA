@@ -20,7 +20,7 @@ test('Очередь: постановка, захват и завершение
     TestCase::assertSame('counterparty', $job['payload_decoded']['entity_type']);
     TestCase::assertNull($jobs->reserve(), 'Вторая задача не должна захватываться');
 
-    $jobs->complete($id);
+    $jobs->complete($id, $job['locked_by'], (string) $job['lease_token']);
     TestCase::assertSame(1, $jobs->stats()['done']);
 });
 
@@ -32,7 +32,7 @@ test('Очередь: повтор с задержкой и переход в de
     $job = $jobs->reserve();
     TestCase::assertNotNull($job);
 
-    $status = $jobs->fail($id, 'временная ошибка');
+    $status = $jobs->fail($id, 'временная ошибка', null, (string) $job['locked_by'], (string) $job['lease_token']);
     TestCase::assertSame('pending', $status);
 
     $row = $db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
@@ -45,7 +45,7 @@ test('Очередь: повтор с задержкой и переход в de
     TestCase::assertNotNull($job);
     TestCase::assertSame(2, (int) $job['attempts']);
 
-    $status = $jobs->fail($id, 'постоянная ошибка');
+    $status = $jobs->fail($id, 'постоянная ошибка', null, (string) $job['locked_by'], (string) $job['lease_token']);
     TestCase::assertSame('dead', $status);
 });
 
@@ -54,8 +54,9 @@ test('Очередь: повтор dead-задачи', static function (): void 
     $jobs = new JobRepository($db);
 
     $id = $jobs->push('b24.entity.sync', ['entity_type' => 'shipment', 'entity_id' => '1'], null, 1);
-    $jobs->reserve();
-    $jobs->fail($id, 'ошибка');
+    $job = $jobs->reserve();
+    TestCase::assertNotNull($job);
+    $jobs->fail($id, 'ошибка', null, (string) $job['locked_by'], (string) $job['lease_token']);
     TestCase::assertSame(1, $jobs->stats()['dead']);
 
     $jobs->retry($id);
@@ -67,8 +68,9 @@ test('Очередь: неоднозначный CREATE требует --force �
     $jobs = new JobRepository($db);
 
     $id = $jobs->push('b24.entity.sync', ['entity_type' => 'shipment', 'entity_id' => '1'], null, 1);
-    $jobs->reserve();
-    $jobs->fail($id, 'Неоднозначный результат создания shipment в «Ласточке»; требуется ручная проверка');
+    $job = $jobs->reserve();
+    TestCase::assertNotNull($job);
+    $jobs->fail($id, 'Неоднозначный результат создания shipment в «Ласточке»; требуется ручная проверка', null, (string) $job['locked_by'], (string) $job['lease_token']);
 
     try {
         $jobs->retry($id);
@@ -88,12 +90,14 @@ test('Очередь: retryAllFailed пропускает неоднозначн
     $jobs = new JobRepository($db);
 
     $ambiguous = $jobs->push('b24.entity.sync', ['entity_type' => 'shipment', 'entity_id' => '1'], null, 1);
-    $jobs->reserve();
-    $jobs->fail($ambiguous, 'Неоднозначный результат создания shipment');
+    $ambiguousJob = $jobs->reserve();
+    TestCase::assertNotNull($ambiguousJob);
+    $jobs->fail($ambiguous, 'Неоднозначный результат создания shipment', null, (string) $ambiguousJob['locked_by'], (string) $ambiguousJob['lease_token']);
 
     $normal = $jobs->push('b24.entity.sync', ['entity_type' => 'shipment', 'entity_id' => '2'], null, 1);
-    $jobs->reserve();
-    $jobs->fail($normal, 'обычная ошибка');
+    $normalJob = $jobs->reserve();
+    TestCase::assertNotNull($normalJob);
+    $jobs->fail($normal, 'обычная ошибка', null, (string) $normalJob['locked_by'], (string) $normalJob['lease_token']);
 
     TestCase::assertSame(1, $jobs->retryAllFailed('dead', false));
     TestCase::assertSame(1, $jobs->stats()['dead']);

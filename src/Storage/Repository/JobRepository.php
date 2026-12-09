@@ -211,6 +211,10 @@ final class JobRepository
     /**
      * Продлевает lease. Возвращает false, если задача уже не принадлежит
      * этому воркеру/токену, lease истёк или locked_until отсутствует.
+     *
+     * Fencing token обязателен: NULL и пустая строка отклоняются
+     * исключением. Проверка worker_id, токена, статуса и срока lease
+     * выполняется в одном условном UPDATE.
      */
     public function heartbeat(
         int $id,
@@ -218,28 +222,27 @@ final class JobRepository
         int $leaseSeconds = 600,
         ?string $leaseToken = null
     ): bool {
+        $workerId = $this->assertWorkerId($workerId);
+        $leaseToken = $this->assertFencingToken($leaseToken);
         $now = Clock::now();
 
-        $sql = 'UPDATE jobs
+        return $this->db->execute(
+            'UPDATE jobs
              SET heartbeat_at = :heartbeat_at, locked_until = :locked_until, updated_at = :updated_at
              WHERE id = :id AND status = :status AND locked_by = :locked_by
-               AND locked_until IS NOT NULL AND locked_until >= :now';
-        $params = [
-            'heartbeat_at' => $now,
-            'locked_until' => Clock::plusSeconds(max(1, $leaseSeconds)),
-            'updated_at' => $now,
-            'id' => $id,
-            'status' => 'running',
-            'locked_by' => $workerId,
-            'now' => $now,
-        ];
-
-        if ($leaseToken !== null) {
-            $sql .= ' AND lease_token = :lease_token';
-            $params['lease_token'] = $leaseToken;
-        }
-
-        return $this->db->execute($sql, $params)->rowCount() > 0;
+               AND lease_token = :lease_token
+               AND locked_until IS NOT NULL AND locked_until >= :now',
+            [
+                'heartbeat_at' => $now,
+                'locked_until' => Clock::plusSeconds(max(1, $leaseSeconds)),
+                'updated_at' => $now,
+                'id' => $id,
+                'status' => 'running',
+                'locked_by' => $workerId,
+                'lease_token' => $leaseToken,
+                'now' => $now,
+            ]
+        )->rowCount() > 0;
     }
 
     /**
@@ -327,33 +330,33 @@ final class JobRepository
         });
     }
 
+    /**
+     * Завершает задачу. Fencing token и worker_id обязательны: без них
+     * старый воркер мог бы записать результат после reclaim.
+     */
     public function complete(int $id, ?string $workerId = null, ?string $leaseToken = null): bool
     {
+        $workerId = $this->assertWorkerId($workerId);
+        $leaseToken = $this->assertFencingToken($leaseToken);
         $now = Clock::now();
-        $sql = 'UPDATE jobs SET status = :status, finished_at = :finished_at, updated_at = :updated_at,
+
+        return $this->db->execute(
+            'UPDATE jobs SET status = :status, finished_at = :finished_at, updated_at = :updated_at,
                  locked_until = NULL, heartbeat_at = NULL, lease_token = NULL, last_error = NULL
              WHERE id = :id AND status = :running
-               AND locked_until IS NOT NULL AND locked_until >= :now';
-        $params = [
-            'status' => 'done',
-            'finished_at' => $now,
-            'updated_at' => $now,
-            'id' => $id,
-            'running' => 'running',
-            'now' => $now,
-        ];
-
-        if ($workerId !== null) {
-            $sql .= ' AND locked_by = :locked_by';
-            $params['locked_by'] = $workerId;
-        }
-
-        if ($leaseToken !== null) {
-            $sql .= ' AND lease_token = :lease_token';
-            $params['lease_token'] = $leaseToken;
-        }
-
-        return $this->db->execute($sql, $params)->rowCount() > 0;
+               AND locked_by = :locked_by AND lease_token = :lease_token
+               AND locked_until IS NOT NULL AND locked_until >= :now',
+            [
+                'status' => 'done',
+                'finished_at' => $now,
+                'updated_at' => $now,
+                'id' => $id,
+                'running' => 'running',
+                'locked_by' => $workerId,
+                'lease_token' => $leaseToken,
+                'now' => $now,
+            ]
+        )->rowCount() > 0;
     }
 
     /**
@@ -366,17 +369,23 @@ final class JobRepository
         ?string $workerId = null,
         ?string $leaseToken = null
     ): string {
+        $workerId = $this->assertWorkerId($workerId);
+        $leaseToken = $this->assertFencingToken($leaseToken);
+
         $row = $this->db->fetch('SELECT * FROM jobs WHERE id = :id', ['id' => $id]);
 
         if ($row === null) {
             return 'stale';
         }
 
-        if ($workerId !== null && (string) ($row['locked_by'] ?? '') !== $workerId) {
+        // Ранние проверки — только быстрый отказ. Окончательное решение
+        // принимает условный UPDATE ниже: между SELECT и UPDATE lease мог
+        // истечь или задача могла быть перехвачена.
+        if ((string) ($row['locked_by'] ?? '') !== $workerId) {
             return 'stale';
         }
 
-        if ($leaseToken !== null && (string) ($row['lease_token'] ?? '') !== $leaseToken) {
+        if ((string) ($row['lease_token'] ?? '') !== $leaseToken) {
             return 'stale';
         }
 
@@ -395,23 +404,16 @@ final class JobRepository
         // reclaimExpired() задача ещё имеет status=running, но старый воркер
         // уже не вправе менять её состояние.
         $guard = 'id = :id AND status = :status AND attempts = :attempts
+                  AND locked_by = :locked_by AND lease_token = :lease_token
                   AND locked_until IS NOT NULL AND locked_until >= :now';
         $guardParams = [
             'id' => $id,
             'status' => 'running',
             'attempts' => $attempts,
+            'locked_by' => $workerId,
+            'lease_token' => $leaseToken,
             'now' => $now,
         ];
-
-        if ($workerId !== null) {
-            $guard .= ' AND locked_by = :locked_by';
-            $guardParams['locked_by'] = $workerId;
-        }
-
-        if ($leaseToken !== null) {
-            $guard .= ' AND lease_token = :lease_token';
-            $guardParams['lease_token'] = $leaseToken;
-        }
 
         if ($attempts >= $maxAttempts) {
             $statement = $this->db->execute(
@@ -456,36 +458,32 @@ final class JobRepository
      */
     public function kill(int $id, string $error, ?string $workerId = null, ?string $leaseToken = null): bool
     {
+        $workerId = $this->assertWorkerId($workerId);
+        $leaseToken = $this->assertFencingToken($leaseToken);
         $now = Clock::now();
+
         // locked_until проверяется прямо в UPDATE: после истечения lease
         // старый воркер не должен перевести задачу в DLQ, даже если
         // reclaimExpired() ещё не успел вернуть её в pending.
-        $sql = 'UPDATE jobs SET status = :status, finished_at = :finished_at, updated_at = :updated_at,
+        return $this->db->execute(
+            'UPDATE jobs SET status = :status, finished_at = :finished_at, updated_at = :updated_at,
                  locked_by = NULL, locked_at = NULL, locked_until = NULL,
                  heartbeat_at = NULL, lease_token = NULL, last_error = :error
              WHERE id = :id AND status = :running
-               AND locked_until IS NOT NULL AND locked_until >= :now';
-        $params = [
-            'status' => 'dead',
-            'finished_at' => $now,
-            'updated_at' => $now,
-            'error' => mb_substr($error, 0, 4000),
-            'id' => $id,
-            'running' => 'running',
-            'now' => $now,
-        ];
-
-        if ($workerId !== null) {
-            $sql .= ' AND locked_by = :locked_by';
-            $params['locked_by'] = $workerId;
-        }
-
-        if ($leaseToken !== null) {
-            $sql .= ' AND lease_token = :lease_token';
-            $params['lease_token'] = $leaseToken;
-        }
-
-        return $this->db->execute($sql, $params)->rowCount() > 0;
+               AND locked_by = :locked_by AND lease_token = :lease_token
+               AND locked_until IS NOT NULL AND locked_until >= :now',
+            [
+                'status' => 'dead',
+                'finished_at' => $now,
+                'updated_at' => $now,
+                'error' => mb_substr($error, 0, 4000),
+                'id' => $id,
+                'running' => 'running',
+                'locked_by' => $workerId,
+                'lease_token' => $leaseToken,
+                'now' => $now,
+            ]
+        )->rowCount() > 0;
     }
 
     /**
@@ -622,6 +620,32 @@ final class JobRepository
         );
 
         return $statement->rowCount();
+    }
+
+    private function assertWorkerId(?string $workerId): string
+    {
+        if ($workerId === null || trim($workerId) === '') {
+            throw new InvalidLeaseTokenException('Для изменения задачи требуется непустой worker_id');
+        }
+
+        return $workerId;
+    }
+
+    /**
+     * Fencing token обязателен для heartbeat/complete/fail/kill. NULL,
+     * пустая строка и строка из пробелов не являются допустимым токеном.
+     * Возвращается исходное значение (без trim), чтобы сравнение с БД было
+     * точным.
+     */
+    private function assertFencingToken(?string $leaseToken): string
+    {
+        if ($leaseToken === null || trim($leaseToken) === '') {
+            throw new InvalidLeaseTokenException(
+                'Для изменения задачи требуется действительный lease_token'
+            );
+        }
+
+        return $leaseToken;
     }
 
     private function isLockError(\PDOException $e): bool

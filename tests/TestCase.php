@@ -106,6 +106,30 @@ final class TestCase
         }
     }
 
+    /**
+     * @param class-string<Throwable> $expected
+     */
+    public static function assertThrows(string $expected, callable $fn, string $message = ''): Throwable
+    {
+        try {
+            $fn();
+        } catch (Throwable $e) {
+            if (!$e instanceof $expected) {
+                throw new AssertionFailed(
+                    ($message !== '' ? $message . ': ' : '')
+                    . 'ожидалось исключение ' . $expected . ', получено ' . $e::class
+                    . ': ' . $e->getMessage()
+                );
+            }
+
+            return $e;
+        }
+
+        throw new AssertionFailed(
+            ($message !== '' ? $message . ': ' : '') . 'ожидалось исключение ' . $expected
+        );
+    }
+
     private static function dump(mixed $value): string
     {
         if (is_string($value)) {

@@ -43,6 +43,18 @@ switch ($path) {
         echo json_encode(['ok' => true, 'count' => $count]);
         return;
 
+    case '/rate-limit-long':
+        if ($count === 1) {
+            // Заведомо больше любого разумного бюджета повторов.
+            header('Retry-After: 3600');
+            http_response_code(429);
+            echo json_encode(['error' => 'rate_limited_long']);
+            return;
+        }
+
+        echo json_encode(['ok' => true, 'count' => $count]);
+        return;
+
     case '/rate-limit-date':
         if ($count === 1) {
             header('Retry-After: ' . gmdate('D, d M Y H:i:s \G\M\T', time() + 1));
@@ -77,6 +89,12 @@ switch ($path) {
         }
 
         echo json_encode(['result' => [['ID' => '1']], 'next' => null]);
+        return;
+
+    case '/crm.long.rate.json':
+        // Лимит Битрикс24 в теле ответа + длинный Retry-After.
+        header('Retry-After: 3600');
+        echo json_encode(['error' => 'QUERY_LIMIT_EXCEEDED', 'error_description' => 'long pause']);
         return;
 
     case '/batch.json':

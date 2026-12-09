@@ -72,6 +72,18 @@ final class Worker
             $leaseToken = (string) ($job['lease_token'] ?? '');
             $eventId = $this->eventId($job);
 
+            if ($leaseToken === '') {
+                // reserve() всегда выдаёт токен. Пустой токен означает
+                // повреждённую строку: менять её нельзя, иначе можно
+                // перезаписать чужую задачу.
+                $this->logger->error('Задача захвачена без lease_token; изменение состояния запрещено', [
+                    'job_id' => $jobId,
+                    'worker_id' => $this->workerId,
+                ]);
+
+                continue;
+            }
+
             $heartbeat = new LeaseHeartbeat(
                 $this->jobs,
                 $jobId,
@@ -98,7 +110,7 @@ final class Worker
                     continue;
                 }
 
-                $completed = $this->jobs->complete($jobId, $this->workerId, $leaseToken !== '' ? $leaseToken : null);
+                $completed = $this->jobs->complete($jobId, $this->workerId, $leaseToken);
 
                 if (!$completed) {
                     $this->logger->warning('Задача завершена, но lease уже был потерян', [
@@ -130,7 +142,7 @@ final class Worker
                         $jobId,
                         $e->getMessage(),
                         $this->workerId,
-                        $leaseToken !== '' ? $leaseToken : null
+                        $leaseToken
                     );
 
                     if ($killed) {
@@ -157,7 +169,7 @@ final class Worker
                     $e->getMessage(),
                     null,
                     $this->workerId,
-                    $leaseToken !== '' ? $leaseToken : null
+                    $leaseToken
                 );
 
                 if ($status === 'stale') {

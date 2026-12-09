@@ -142,7 +142,8 @@ final class App
             (int) $this->config()->get('http.timeout', 20),
             (int) $this->config()->get('http.retries', 3),
             (int) $this->config()->get('http.connect_timeout', 10),
-            (int) $this->config()->get('http.max_retry_seconds', 60)
+            (int) $this->config()->get('http.max_retry_seconds', 60),
+            (int) $this->config()->get('http.max_retry_after_seconds', 60)
         );
     }
 
@@ -163,7 +164,9 @@ final class App
             $this->logger(),
             ((int) $this->config()->get('b24.min_interval_ms', 550)) / 1000,
             new RateLimiter($this->db()),
-            (int) $this->config()->get('b24.timeout', 30)
+            (int) $this->config()->get('b24.timeout', 30),
+            (int) $this->config()->get('b24.max_retry_seconds', 60),
+            (int) $this->config()->get('b24.max_attempts', 3)
         );
 
         return $this->restClient;

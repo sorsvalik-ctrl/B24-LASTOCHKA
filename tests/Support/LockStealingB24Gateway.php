@@ -16,11 +16,16 @@ final class LockStealingB24Gateway implements GatewayInterface
     /** @var callable(): void */
     private $onFetch;
 
+    /** @var callable(): void|null */
+    private $onUpdate;
+
     public function __construct(
         private readonly FakeB24Gateway $inner,
-        callable $onFetch
+        callable $onFetch,
+        ?callable $onUpdate = null
     ) {
         $this->onFetch = $onFetch;
+        $this->onUpdate = $onUpdate;
     }
 
     public function fetch(string $entityType, string $id): ?array
@@ -38,6 +43,10 @@ final class LockStealingB24Gateway implements GatewayInterface
     public function update(string $entityType, string $id, array $fields): void
     {
         $this->inner->update($entityType, $id, $fields);
+
+        if ($this->onUpdate !== null) {
+            ($this->onUpdate)();
+        }
     }
 
     public function delete(string $entityType, string $id): void

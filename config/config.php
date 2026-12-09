@@ -37,6 +37,9 @@ return [
         'timeout' => Env::int('HTTP_TIMEOUT', 20),
         'connect_timeout' => Env::int('HTTP_CONNECT_TIMEOUT', 10),
         'max_retry_seconds' => Env::int('HTTP_MAX_RETRY_SECONDS', 60),
+        // Верхняя граница одной задержки Retry-After. Слишком большой
+        // Retry-After не выходит за общий бюджет повторов.
+        'max_retry_after_seconds' => Env::int('HTTP_MAX_RETRY_AFTER_SECONDS', 60),
         'retries' => Env::int('HTTP_RETRIES', 3),
         'max_body_bytes' => Env::int('HTTP_MAX_BODY_BYTES', 1048576),
     ],
@@ -77,6 +80,11 @@ return [
         'min_interval_ms' => Env::int('B24_MIN_INTERVAL_MS', 550),
         // Таймаут одного HTTP-запроса к REST Битрикс24.
         'timeout' => Env::int('B24_TIMEOUT', 30),
+        // Жёсткий бюджет внешних повторов RestClient (включая
+        // QUERY_LIMIT_EXCEEDED в теле ответа). Вложенный HttpClient
+        // получает только остаток этого бюджета.
+        'max_retry_seconds' => Env::int('B24_MAX_RETRY_SECONDS', 60),
+        'max_attempts' => Env::int('B24_MAX_ATTEMPTS', 3),
     ],
 
     'lastochka' => [
