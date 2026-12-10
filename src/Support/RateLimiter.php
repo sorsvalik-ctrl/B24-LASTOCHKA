@@ -12,19 +12,58 @@ use Firmova\LastochkaB24\Storage\Database;
  * Хранит «следующий разрешённый слот» в БД, поэтому несколько воркеров
  * делят один общий лимит. Для SQLite используется BEGIN IMMEDIATE, для
  * MySQL — SELECT ... FOR UPDATE.
+ *
+ * Ожидание ограничено абсолютным deadline общего retry budget. Если слот
+ * не помещается в остаток бюджета, выбрасывается RateLimitTimeoutException
+ * до отправки HTTP-запроса.
  */
 final class RateLimiter
 {
-    public function __construct(private readonly Database $db)
-    {
+    /** @var callable(float): void */
+    private $sleeper;
+
+    /** @var callable(): float */
+    private $clock;
+
+    public function __construct(
+        private readonly Database $db,
+        ?callable $sleeper = null,
+        ?callable $clock = null
+    ) {
+        $this->sleeper = $sleeper ?? static function (float $seconds): void {
+            if ($seconds > 0) {
+                usleep((int) round($seconds * 1_000_000));
+            }
+        };
+        $this->clock = $clock ?? static fn (): float => microtime(true);
     }
 
-    public function acquire(string $name, int $intervalMs): void
+    /**
+     * @param float|null $deadline Абсолютный deadline (unix time с долями).
+     *                            null — прежнее поведение без ограничения.
+     */
+    public function acquire(string $name, int $intervalMs, ?float $deadline = null): void
     {
         $waitMs = $this->reserve($name, $intervalMs);
 
-        if ($waitMs > 0) {
-            usleep($waitMs * 1000);
+        if ($waitMs <= 0) {
+            return;
+        }
+
+        if ($deadline !== null) {
+            $remainingMs = (int) floor(($deadline - $this->now()) * 1000);
+
+            if ($remainingMs <= 0 || $waitMs > $remainingMs) {
+                throw new RateLimitTimeoutException(
+                    "Ожидание rate limiter ({$waitMs} мс) не помещается в оставшийся бюджет"
+                );
+            }
+        }
+
+        $this->sleep($waitMs / 1000);
+
+        if ($deadline !== null && $this->now() >= $deadline) {
+            throw new RateLimitTimeoutException('Deadline истёк во время ожидания rate limiter');
         }
     }
 
@@ -39,7 +78,7 @@ final class RateLimiter
             return 0;
         }
 
-        $now = (int) floor(microtime(true) * 1000);
+        $now = (int) floor($this->now() * 1000);
 
         if ($this->db->driver() === 'sqlite') {
             $pdo = $this->db->pdo();
@@ -92,5 +131,19 @@ final class RateLimiter
         );
 
         return $slot;
+    }
+
+    private function sleep(float $seconds): void
+    {
+        if ($seconds <= 0) {
+            return;
+        }
+
+        ($this->sleeper)($seconds);
+    }
+
+    private function now(): float
+    {
+        return ($this->clock)();
     }
 }

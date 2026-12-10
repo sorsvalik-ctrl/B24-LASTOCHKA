@@ -84,6 +84,7 @@ switch ($path) {
 
     case '/crm.deal.list.json':
         if ($count === 1) {
+            header('Retry-After: 1');
             echo json_encode(['error' => 'QUERY_LIMIT_EXCEEDED', 'error_description' => 'too many']);
             return;
         }

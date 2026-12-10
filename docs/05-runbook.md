@@ -96,8 +96,26 @@ SYNC_DIR_PAYMENT=off
 
 ```bash
 chmod 600 .env
-chmod -R ug+rwX var
+umask 027
+chown -R www-data:www-data /opt/lastochka-b24/var
+find /opt/lastochka-b24/var -type d -exec chmod 750 {} +
+find /opt/lastochka-b24/var -type f -exec chmod 640 {} +
 ```
+
+`chmod -R ug+rwX var` не использовать: он оставляет доступ для остальных
+пользователей. Каталоги — `0750`, файлы БД/логов — `0640`. Владелец не
+меняется автоматически. Если PHP-FPM, CLI и Worker работают под разными
+пользователями, они должны входить в одну группу:
+
+```bash
+# пример: сервисный пользователь lastochka и общая группа lastochka
+sudo usermod -aG lastochka <cli-user>
+sudo chown -R lastochka:lastochka /opt/lastochka-b24/var
+```
+
+Существующие файлы с более широкими правами исправляются теми же
+командами `find ... -exec chmod`. Секреты и содержимое БД в диагностику не
+выводятся.
 
 ### 2.3. База
 
@@ -155,9 +173,9 @@ request_terminate_timeout = 30s
 ### 2.6. Cron
 
 ```cron
-* * * * *   www-data cd /opt/lastochka-b24 && php bin/cron.php >> var/logs/cron.log 2>&1
-*/5 * * * * www-data cd /opt/lastochka-b24 && php bin/console.php sync:pull all >> var/logs/pull.log 2>&1
-0 3 * * *   www-data cd /opt/lastochka-b24 && php bin/console.php queue:purge --days=14 >> var/logs/purge.log 2>&1
+* * * * *   www-data umask 027; cd /opt/lastochka-b24 && php bin/cron.php >> var/logs/cron.log 2>&1
+*/5 * * * * www-data umask 027; cd /opt/lastochka-b24 && php bin/console.php sync:pull all >> var/logs/pull.log 2>&1
+0 3 * * *   www-data umask 027; cd /opt/lastochka-b24 && php bin/console.php queue:purge --days=14 >> var/logs/purge.log 2>&1
 ```
 
 Если очередь большая, запускайте несколько воркеров:
@@ -360,6 +378,7 @@ php bin/console.php status
 
 - [ ] HTTPS с валидным сертификатом.
 - [ ] `.env` с правами `600`, не в git.
+- [ ] `var/`: каталоги `750`, файлы `640`; владелец и общая группа настроены.
 - [ ] `public/` — единственный веб-корень.
 - [ ] `HEALTH_TOKEN` задан; `/health` публичный, `/health/detailed` — только с токеном.
 - [ ] `B24_OUTGOING_TOKEN` и `LASTOCHKA_WEBHOOK_SECRET` заданы.

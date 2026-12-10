@@ -9,6 +9,7 @@ use Firmova\LastochkaB24\Support\HttpException;
 use Firmova\LastochkaB24\Support\HttpResponse;
 use Firmova\LastochkaB24\Support\Logger;
 use Firmova\LastochkaB24\Support\RateLimiter;
+use Firmova\LastochkaB24\Support\RateLimitTimeoutException;
 use Firmova\LastochkaB24\Support\RetryBudget;
 
 /**
@@ -72,9 +73,18 @@ final class RestClient
                 break;
             }
 
-            $this->throttle();
-
             try {
+                // Ожидание limiter ограничено тем же абсолютным deadline.
+                $this->throttle($deadline);
+
+                // После ожидания повторно проверяем бюджет: limiter мог
+                // вернуться ровно на дедлайне. Запрос в этом случае не шлём.
+                if ($this->now() >= $deadline) {
+                    throw new RateLimitTimeoutException(
+                        'Общий retry budget исчерпан во время ожидания rate limiter'
+                    );
+                }
+
                 $remaining = max(1, (int) ceil($deadline - $this->now()));
 
                 $response = $this->http->request('POST', $url, [
@@ -86,6 +96,13 @@ final class RestClient
                     // Вложенные повторы не должны выходить за общий бюджет.
                     'max_retry_seconds' => $remaining,
                 ]);
+            } catch (RateLimitTimeoutException $e) {
+                // Не маскируем под сетевую ошибку: HTTP-запрос не отправлялся.
+                throw new RestException(
+                    "Битрикс24: исчерпан бюджет ожидания перед вызовом {$method}",
+                    'RETRY_BUDGET_EXHAUSTED',
+                    $e->getMessage()
+                );
             } catch (HttpException $e) {
                 $this->logger->error('Ошибка HTTP при вызове метода Битрикс24', [
                     'method' => $method,
@@ -311,14 +328,18 @@ final class RestClient
         return min(10, max(1, 2 ** ($attempt - 1)));
     }
 
-    private function throttle(): void
+    private function throttle(?float $deadline = null): void
     {
         if ($this->minIntervalSeconds <= 0) {
             return;
         }
 
         if ($this->rateLimiter !== null) {
-            $this->rateLimiter->acquire('b24', (int) round($this->minIntervalSeconds * 1000));
+            $this->rateLimiter->acquire(
+                'b24',
+                (int) round($this->minIntervalSeconds * 1000),
+                $deadline
+            );
 
             return;
         }
@@ -327,6 +348,16 @@ final class RestClient
         $wait = $this->minIntervalSeconds - $elapsed;
 
         if ($wait > 0) {
+            if ($deadline !== null) {
+                $remaining = $deadline - $this->now();
+
+                if ($remaining <= 0 || $wait >= $remaining) {
+                    throw new RateLimitTimeoutException(
+                        'Ожидание throttle не помещается в оставшийся retry budget'
+                    );
+                }
+            }
+
             $this->sleep($wait);
         }
 

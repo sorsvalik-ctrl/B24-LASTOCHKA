@@ -41,9 +41,11 @@ systemctl enable --now "php${PHP_VERSION}-fpm" || true
 systemctl enable --now nginx || true
 
 echo "== Права =="
+umask 027
 mkdir -p "${APP_DIR}/var/logs"
 chown -R "${WEB_USER}:${WEB_USER}" "${APP_DIR}/var"
-chmod -R ug+rwX "${APP_DIR}/var"
+find "${APP_DIR}/var" -type d -exec chmod 750 {} +
+find "${APP_DIR}/var" -type f -exec chmod 640 {} +
 
 if [ ! -f "${APP_DIR}/.env" ]; then
   cp "${APP_DIR}/deploy/env.production.example" "${APP_DIR}/.env"
@@ -61,6 +63,8 @@ cd "${APP_DIR}"
 runuser -u "${WEB_USER}" -- php bin/console.php migrate
 runuser -u "${WEB_USER}" -- php bin/console.php status
 chown -R "${WEB_USER}:${WEB_USER}" "${APP_DIR}/var"
+find "${APP_DIR}/var" -type d -exec chmod 750 {} +
+find "${APP_DIR}/var" -type f -exec chmod 640 {} +
 
 echo "== nginx =="
 sed "s/integration.example.ru/${DOMAIN}/g; s#php8.3-fpm.sock#php${PHP_VERSION}-fpm.sock#g" \

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Firmova\LastochkaB24\Storage;
 
+use Firmova\LastochkaB24\Support\RuntimePermissions;
 use PDO;
 use PDOStatement;
 
@@ -26,10 +27,23 @@ final class Database
         $this->driver = (string) $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
 
         if ($this->driver === 'sqlite') {
+            $path = $this->sqliteFilePath();
+
+            if ($path !== null) {
+                // PDO мог создать файл с правами из umask. Ограничиваем до
+                // 0640 до включения WAL, чтобы и -wal/-shm наследовали
+                // безопасный режим.
+                RuntimePermissions::restrictSqliteDatabase($path);
+            }
+
             $this->pdo->exec('PRAGMA journal_mode = WAL');
             $this->pdo->exec('PRAGMA busy_timeout = 5000');
             $this->pdo->exec('PRAGMA foreign_keys = ON');
             $this->pdo->exec('PRAGMA synchronous = NORMAL');
+
+            if ($path !== null) {
+                RuntimePermissions::restrictSqliteDatabase($path);
+            }
         }
     }
 
@@ -142,5 +156,24 @@ final class Database
     public function conflictSuffix(string $columns): string
     {
         return $this->driver === 'mysql' ? '' : " ON CONFLICT({$columns}) DO NOTHING";
+    }
+
+    /**
+     * Путь к файлу SQLite. Для :memory: и URI-DSN возвращает null: менять
+     * права там нечего или нельзя однозначно определить путь.
+     */
+    private function sqliteFilePath(): ?string
+    {
+        if (!str_starts_with($this->dsn, 'sqlite:')) {
+            return null;
+        }
+
+        $path = substr($this->dsn, strlen('sqlite:'));
+
+        if ($path === '' || $path === ':memory:' || str_starts_with($path, 'file:')) {
+            return null;
+        }
+
+        return $path;
     }
 }

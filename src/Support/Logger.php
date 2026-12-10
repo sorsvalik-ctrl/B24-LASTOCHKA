@@ -76,17 +76,58 @@ final class Logger
 
         if ($this->file !== null && $this->file !== '') {
             $dir = dirname($this->file);
-            if (!is_dir($dir)) {
-                @mkdir($dir, 0775, true);
+
+            try {
+                if (!is_dir($dir)) {
+                    RuntimePermissions::ensureDirectory($dir);
+                } elseif (self::isRuntimeDirectory($dir)) {
+                    // Не меняем права системных каталогов вне var/ (например,
+                    // если LOG_FILE указывает в /var/log).
+                    RuntimePermissions::restrictDirectory($dir);
+                }
+            } catch (\Throwable) {
+                // Логгер не должен прерывать обработку запроса/задачи.
             }
 
-            @file_put_contents($this->file, $line, FILE_APPEND | LOCK_EX);
+            $handle = @fopen($this->file, 'ab');
+
+            if ($handle === false) {
+                @file_put_contents('php://stderr', $line, FILE_APPEND);
+
+                return;
+            }
+
+            // Ограничиваем права до записи содержимого, а не после.
+            RuntimePermissions::restrictFile($this->file);
+
+            if (@flock($handle, LOCK_EX)) {
+                @fwrite($handle, $line);
+                @flock($handle, LOCK_UN);
+            }
+
+            @fclose($handle);
 
             return;
         }
 
         // STDERR не определён в web SAPI (FPM/Apache).
         file_put_contents('php://stderr', $line, FILE_APPEND);
+    }
+
+    private static function isRuntimeDirectory(string $dir): bool
+    {
+        if (!defined('APP_ROOT')) {
+            return false;
+        }
+
+        $root = realpath(APP_ROOT . '/var');
+        $real = realpath($dir);
+
+        if ($root === false || $real === false) {
+            return false;
+        }
+
+        return $real === $root || str_starts_with($real, $root . DIRECTORY_SEPARATOR);
     }
 
     /**
