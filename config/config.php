@@ -56,6 +56,13 @@ return [
         'debug' => Env::bool('APP_DEBUG', false),
     ],
 
+    'alerts' => [
+        // Необязательный webhook для DLQ-уведомлений (Slack/Teams/свой сервис).
+        // Пусто — уведомление остаётся только в логе (error).
+        'webhook_url' => Env::get('ALERT_WEBHOOK_URL', ''),
+        'timeout' => Env::int('ALERT_TIMEOUT', 10),
+    ],
+
     'b24' => [
         // Полный URL входящего вебхука:
         // https://<portal>.bitrix24.ru/rest/<user_id>/<token>/
@@ -234,5 +241,9 @@ return [
         'retry_ambiguous_create' => Env::bool('SYNC_RETRY_AMBIGUOUS_CREATE', false),
         // Допустимое расхождение часов при newest_wins (секунды).
         'conflict_clock_skew_seconds' => Env::int('SYNC_CONFLICT_CLOCK_SKEW_SECONDS', 2),
+        // Запрещать создание shipment/contact, если связанная компания
+        // не найдена или не синхронизирована. false — прежнее best-effort
+        // поведение (создать без COMPANY_ID).
+        'require_linked_company' => Env::bool('SYNC_REQUIRE_LINKED_COMPANY', true),
     ],
 ];

@@ -30,6 +30,7 @@ use Firmova\LastochkaB24\Support\Config;
 use Firmova\LastochkaB24\Support\HttpClient;
 use Firmova\LastochkaB24\Support\Logger;
 use Firmova\LastochkaB24\Support\RateLimiter;
+use Firmova\LastochkaB24\Support\AlertNotifier;
 use Firmova\LastochkaB24\Sync\ConflictResolver;
 use Firmova\LastochkaB24\Sync\Mapper;
 use Firmova\LastochkaB24\Sync\SyncEngine;
@@ -144,6 +145,16 @@ final class App
             (int) $this->config()->get('http.connect_timeout', 10),
             (int) $this->config()->get('http.max_retry_seconds', 60),
             (int) $this->config()->get('http.max_retry_after_seconds', 60)
+        );
+    }
+
+    public function alerts(): AlertNotifier
+    {
+        return new AlertNotifier(
+            $this->logger(),
+            $this->http(),
+            (string) $this->config()->get('alerts.webhook_url', ''),
+            (int) $this->config()->get('alerts.timeout', 10)
         );
     }
 
@@ -295,7 +306,8 @@ final class App
             $this->config(),
             $this->logger(),
             null,
-            $this->events()
+            $this->events(),
+            $this->alerts()
         );
     }
 

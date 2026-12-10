@@ -8,7 +8,9 @@ use Firmova\LastochkaB24\Storage\Repository\EventRepository;
 use Firmova\LastochkaB24\Storage\Repository\IdempotencyRepository;
 use Firmova\LastochkaB24\Storage\Repository\JobRepository;
 use Firmova\LastochkaB24\Sync\AmbiguousCreateException;
+use Firmova\LastochkaB24\Sync\LinkedCompanyMissingException;
 use Firmova\LastochkaB24\Sync\SyncEngine;
+use Firmova\LastochkaB24\Support\AlertNotifier;
 use Firmova\LastochkaB24\Support\Config;
 use Firmova\LastochkaB24\Support\Logger;
 
@@ -23,7 +25,8 @@ final class Worker
         private readonly Config $config,
         private readonly Logger $logger,
         ?string $workerId = null,
-        private readonly ?EventRepository $events = null
+        private readonly ?EventRepository $events = null,
+        private readonly ?AlertNotifier $alerts = null
     ) {
         $this->workerId = $workerId ?? ((gethostname() ?: 'host') . ':' . getmypid() . ':' . bin2hex(random_bytes(4)));
     }
@@ -47,6 +50,14 @@ final class Worker
                 'requeued' => $recovered['requeued'],
                 'dead' => $recovered['dead'],
             ]);
+
+            if ($recovered['dead'] > 0) {
+                $this->alerts?->dlq('lease_expired', [
+                    'worker_id' => $this->workerId,
+                    'requeued' => $recovered['requeued'],
+                    'dead' => $recovered['dead'],
+                ]);
+            }
         }
 
         $this->reconcileEventStatuses();
@@ -154,6 +165,7 @@ final class Worker
                             'job_type' => $job['job_type'],
                             'error' => $e->getMessage(),
                         ]);
+                        $this->alerts?->dlq('ambiguous_create', $this->jobAlertContext($job, $jobId, $e));
                     } else {
                         $this->logger->warning('Не удалось перевести задачу в DLQ: lease потерян', [
                             'job_id' => $jobId,
@@ -186,6 +198,10 @@ final class Worker
 
                 if ($status === 'dead') {
                     $this->markEventFailed($eventId, $e->getMessage());
+                    $this->alerts?->dlq(
+                        $e instanceof LinkedCompanyMissingException ? 'linked_company_missing' : 'job_dead',
+                        $this->jobAlertContext($job, $jobId, $e)
+                    );
                 }
 
                 $this->logger->error('Задача очереди завершилась ошибкой', [
@@ -357,6 +373,25 @@ final class Worker
             ],
             default => throw new \RuntimeException('Неизвестный тип задачи: ' . $job['job_type']),
         };
+    }
+
+    /**
+     * @param array<string, mixed> $job
+     * @return array<string, mixed>
+     */
+    private function jobAlertContext(array $job, int $jobId, \Throwable $e): array
+    {
+        $payload = is_array($job['payload_decoded'] ?? null) ? $job['payload_decoded'] : [];
+
+        return [
+            'job_id' => $jobId,
+            'job_type' => $job['job_type'] ?? null,
+            'entity_type' => $payload['entity_type'] ?? null,
+            'entity_id' => $payload['entity_id'] ?? null,
+            'attempts' => $job['attempts'] ?? null,
+            'max_attempts' => $job['max_attempts'] ?? null,
+            'error' => $e->getMessage(),
+        ];
     }
 
     /**

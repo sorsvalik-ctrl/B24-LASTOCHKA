@@ -171,6 +171,11 @@ EntityType::SHIPMENT => [
 разных данных применяется безопасное правило «не перезаписывать»
 (`ambiguous_event_order`).
 
+При `SYNC_REQUIRE_LINKED_COMPANY=true` (по умолчанию) `shipment` и `contact`
+не создаются, если связанная компания не найдена. Задача уходит в retry, а
+после исчерпания попыток — в DLQ. Подробнее — в
+[docs/13-full-snapshot.md](13-full-snapshot.md).
+
 `event_id` и `version` не являются бизнес-полями и не пишутся в Битрикс24.
 
 ## 6. Даты, время, валюта

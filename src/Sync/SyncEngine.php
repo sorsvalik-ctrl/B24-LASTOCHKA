@@ -1085,9 +1085,16 @@ final class SyncEngine
                 : ['field' => 'companyLastochkaId', 'target' => 'companyB24Id'];
         }
 
-        if ($link === null || empty($canonical[$link['field']]) || !empty($canonical[$link['target']])) {
+        if ($link === null || empty($canonical[$link['field']])) {
             return $canonical;
         }
+
+        if (!empty($canonical[$link['target']])) {
+            return $canonical;
+        }
+
+        $strict = (bool) $this->config->get('sync.require_linked_company', true);
+        $failure = null;
 
         try {
             $this->renewLock($touch);
@@ -1104,6 +1111,8 @@ final class SyncEngine
             // связанной сущности: продолжать мутации нельзя.
             throw $e;
         } catch (\Throwable $e) {
+            $failure = $e;
+
             $this->logger->warning('Не удалось предварительно синхронизировать связанную компанию', [
                 'entity_type' => $type,
                 'source' => $source,
@@ -1111,10 +1120,31 @@ final class SyncEngine
                 'error' => $e->getMessage(),
             ]);
 
+            if (!$strict) {
+                return $canonical;
+            }
+        }
+
+        $canonical = $this->enrichLinks($type, $canonical, $source);
+
+        if (!empty($canonical[$link['target']])) {
             return $canonical;
         }
 
-        return $this->enrichLinks($type, $canonical, $source);
+        if ($strict) {
+            throw new LinkedCompanyMissingException(
+                sprintf(
+                    'Связанная компания не найдена для %s (%s=%s); создание отложено',
+                    $type,
+                    $link['field'],
+                    (string) $canonical[$link['field']]
+                ),
+                0,
+                $failure
+            );
+        }
+
+        return $canonical;
     }
 
     /**
