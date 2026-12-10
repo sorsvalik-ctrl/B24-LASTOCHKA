@@ -91,6 +91,26 @@ final class Clock
     }
 
     /**
+     * Нормализует метку времени события в UTC с микросекундами.
+     * Такой формат сохраняет порядок событий, пришедших в одну секунду,
+     * и остаётся лексикографически сравнимым.
+     */
+    public static function toUtcMicro(?string $value): ?string
+    {
+        if ($value === null || trim($value) === '') {
+            return null;
+        }
+
+        try {
+            return (new \DateTimeImmutable($value))
+                ->setTimezone(new \DateTimeZone('UTC'))
+                ->format('Y-m-d\TH:i:s.u\Z');
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    /**
      * Парсит дату Битрикс24 (обычно с офсетом портала) и возвращает UTC.
      */
     public static function fromBitrix(?string $value): ?string

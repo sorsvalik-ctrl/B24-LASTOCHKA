@@ -160,7 +160,7 @@ final class SyncEngine
     }
 
     /**
-     * @param array{entity_type: string, entity_id: string, action: string, version?: ?int} $event
+     * @param array{entity_type: string, entity_id: string, action: string, version?: ?int, event_at?: ?string} $event
      * @return array{type: string, payload: array<string, mixed>}|null
      */
     public function planLastochkaEvent(array $event): ?array
@@ -178,13 +178,14 @@ final class SyncEngine
                 'entity_id' => $event['entity_id'],
                 'action' => $event['action'],
                 'version' => $event['version'] ?? null,
+                'event_at' => $event['event_at'] ?? null,
                 'correlation_id' => Uuid::v4(),
             ],
         ];
     }
 
     /**
-     * @param array{entity_type: string, entity_id: string, action: string, payload: array<string, mixed>, version?: ?int} $event
+     * @param array{entity_type: string, entity_id: string, action: string, payload: array<string, mixed>, version?: ?int, event_at?: ?string} $event
      * @return array{type: string, payload: array<string, mixed>}|null
      */
     public function planLastochkaPayload(array $event): ?array
@@ -202,6 +203,7 @@ final class SyncEngine
                 'entity_id' => $event['entity_id'],
                 'action' => $event['action'],
                 'version' => $event['version'] ?? null,
+                'event_at' => $event['event_at'] ?? null,
                 'payload' => $event['payload'],
                 'correlation_id' => Uuid::v4(),
             ],
@@ -229,7 +231,7 @@ final class SyncEngine
     }
 
     /**
-     * @param array{entity_type: string, entity_id: string, action: string, version?: ?int} $event
+     * @param array{entity_type: string, entity_id: string, action: string, version?: ?int, event_at?: ?string} $event
      */
     public function enqueueLastochkaEvent(array $event, ?string $dedupeKey = null, ?int $eventId = null): bool
     {
@@ -249,7 +251,7 @@ final class SyncEngine
     }
 
     /**
-     * @param array{entity_type: string, entity_id: string, action: string, payload: array<string, mixed>, version?: ?int} $event
+     * @param array{entity_type: string, entity_id: string, action: string, payload: array<string, mixed>, version?: ?int, event_at?: ?string} $event
      */
     public function enqueueLastochkaPayload(array $event, ?string $dedupeKey = null, ?int $eventId = null): bool
     {
@@ -456,7 +458,7 @@ final class SyncEngine
     /**
      * @return array{status: string, action?: string, b24_id?: string, reason?: string}
      */
-    public function syncFromLastochka(string $type, string $id, ?string $correlationId = null, ?string $action = null, ?int $version = null): array
+    public function syncFromLastochka(string $type, string $id, ?string $correlationId = null, ?string $action = null, ?int $version = null, ?string $eventAt = null): array
     {
         $correlationId ??= Uuid::v4();
 
@@ -501,6 +503,7 @@ final class SyncEngine
                 $correlationId,
                 $action,
                 $version,
+                $eventAt,
                 $touch
             )
         );
@@ -512,7 +515,7 @@ final class SyncEngine
      * @param array<string, mixed> $payload
      * @return array{status: string, action?: string, b24_id?: string, reason?: string}
      */
-    public function syncFromLastochkaPayload(string $type, array $payload, ?string $correlationId = null, ?string $action = null, ?int $version = null): array
+    public function syncFromLastochkaPayload(string $type, array $payload, ?string $correlationId = null, ?string $action = null, ?int $version = null, ?string $eventAt = null): array
     {
         // Для выключенного направления/платежей/удалений не нужно ни читать
         // payload в каноническую модель, ни брать блокировку.
@@ -521,13 +524,13 @@ final class SyncEngine
             || $type === EntityType::PAYMENT
             || $action === 'delete'
         ) {
-            return $this->doSyncFromLastochkaPayload($type, $payload, $correlationId, $action, $version);
+            return $this->doSyncFromLastochkaPayload($type, $payload, $correlationId, $action, $version, $eventAt);
         }
 
         $id = $payload['id'] ?? ($payload['data']['id'] ?? null);
 
         if (!is_string($id) && !is_int($id)) {
-            return $this->doSyncFromLastochkaPayload($type, $payload, $correlationId, $action, $version);
+            return $this->doSyncFromLastochkaPayload($type, $payload, $correlationId, $action, $version, $eventAt);
         }
 
         $canonical = $this->mapper->toCanonical($type, $payload, 'lastochka');
@@ -541,6 +544,7 @@ final class SyncEngine
                 $correlationId,
                 $action,
                 $version,
+                $eventAt,
                 $touch
             )
         );
@@ -550,7 +554,7 @@ final class SyncEngine
      * @param array<string, mixed> $payload
      * @return array{status: string, action?: string, b24_id?: string, reason?: string}
      */
-    private function doSyncFromLastochkaPayload(string $type, array $payload, ?string $correlationId = null, ?string $action = null, ?int $version = null, ?callable $touch = null): array
+    private function doSyncFromLastochkaPayload(string $type, array $payload, ?string $correlationId = null, ?string $action = null, ?int $version = null, ?string $eventAt = null, ?callable $touch = null): array
     {
         $correlationId ??= Uuid::v4();
         $this->renewLock($touch);
@@ -574,7 +578,7 @@ final class SyncEngine
             throw new SyncException("В payload «Ласточки» нет ID для {$type}");
         }
 
-        return $this->syncLastochkaCanonical($type, $id, $canonical, $correlationId, $action, $version, $touch);
+        return $this->syncLastochkaCanonical($type, $id, $canonical, $correlationId, $action, $version, $eventAt, $touch);
     }
 
     /**
@@ -588,9 +592,20 @@ final class SyncEngine
         string $correlationId,
         ?string $action = null,
         ?int $version = null,
+        ?string $eventAt = null,
         ?callable $touch = null
     ): array {
         $this->renewLock($touch);
+
+        $eventAt = Clock::toUtcMicro($eventAt);
+
+        if ($eventAt !== null) {
+            // В контракте полного снимка нет updated_at: временем изменения
+            // сущности считается timestamp события. Оно же используется
+            // ConflictResolver для newest_wins.
+            $canonical['updatedAt'] = $eventAt;
+        }
+
         $canonical = $this->enrichLinks($type, $canonical, 'lastochka');
         $canonical = $this->ensureLinkedEntities($type, $canonical, 'lastochka', $correlationId, $touch);
         $canonical = $this->normalizeRequired($type, $canonical);
@@ -611,9 +626,36 @@ final class SyncEngine
             return ['status' => 'skipped', 'reason' => 'stale_event'];
         }
 
+        // Защита от запоздавшего полного снимка. Строго более старый
+        // timestamp не применяется. Равный timestamp при отличающихся
+        // данных считается неоднозначным: не перезаписываем актуальное
+        // состояние, пока «Ласточка» не подтвердит порядок событий.
+        if ($eventAt !== null && $map !== null && !empty($map['lastochka_event_at'])) {
+            $incomingAt = $this->eventTimestamp($eventAt);
+            $storedAt = $this->eventTimestamp((string) $map['lastochka_event_at']);
+
+            if ($incomingAt !== null && $storedAt !== null) {
+                if ($incomingAt < $storedAt) {
+                    $this->log->add($correlationId, 'lastochka_to_b24', $type, $map['b24_id'] ?? null, $id, 'compare', 'skipped', 'Устаревшее событие по timestamp');
+
+                    return ['status' => 'skipped', 'reason' => 'stale_event'];
+                }
+
+                if ($incomingAt == $storedAt && ($map['lastochka_hash'] ?? null) !== $hash) {
+                    $this->log->add($correlationId, 'lastochka_to_b24', $type, $map['b24_id'] ?? null, $id, 'compare', 'skipped', 'Неоднозначный порядок событий: одинаковый timestamp');
+
+                    return ['status' => 'skipped', 'reason' => 'ambiguous_event_order'];
+                }
+            }
+        }
+
         if ($map !== null && ($map['lastochka_hash'] ?? null) === $hash) {
             if ($version !== null) {
                 $this->map->saveLastochkaVersion((int) $map['id'], $version);
+            }
+
+            if ($eventAt !== null) {
+                $this->map->saveLastochkaEventAt((int) $map['id'], $eventAt);
             }
 
             $this->log->add($correlationId, 'lastochka_to_b24', $type, $map['b24_id'] ?? null, $id, 'compare', 'skipped', 'Нет изменений (эхо или повтор)');
@@ -662,7 +704,7 @@ final class SyncEngine
         }
 
         if ($existingRaw !== null && $b24Id !== null && $b24Id !== '') {
-            return $this->updateB24FromLastochka($type, $b24Id, $existingRaw, $canonical, $id, $correlationId, $hash, $version, $touch);
+            return $this->updateB24FromLastochka($type, $b24Id, $existingRaw, $canonical, $id, $correlationId, $hash, $version, $eventAt, $touch);
         }
 
         if (!$this->canCreate($type, 'lastochka')) {
@@ -671,7 +713,7 @@ final class SyncEngine
             return ['status' => 'skipped', 'reason' => 'create_not_allowed'];
         }
 
-        return $this->createB24FromLastochka($type, $canonical, $id, $correlationId, $hash, $version, $touch);
+        return $this->createB24FromLastochka($type, $canonical, $id, $correlationId, $hash, $version, $eventAt, $touch);
     }
 
     /**
@@ -688,11 +730,25 @@ final class SyncEngine
         string $correlationId,
         string $hash,
         ?int $version = null,
+        ?string $eventAt = null,
         ?callable $touch = null
     ): array {
         $existing = $this->mapper->toCanonical($type, $existingRaw, 'b24');
         $existing = $this->enrichLinks($type, $existing, 'b24');
-        $resolution = $this->conflicts->resolveWithReport($type, $canonical, $existing, 'lastochka');
+
+        // Полный снимок из «Ласточки» описывает текущее состояние целиком,
+        // поэтому для полей без явного владельца побеждает источник.
+        // Порядок событий «Ласточки» уже проверен по event timestamp выше.
+        // Для исторических событий без timestamp сохраняется настроенная
+        // стратегия (обычно newest_wins).
+        $strategyOverride = $eventAt !== null ? 'source_wins' : null;
+        $resolution = $this->conflicts->resolveWithReport(
+            $type,
+            $canonical,
+            $existing,
+            'lastochka',
+            $strategyOverride
+        );
         $merged = $resolution['data'];
         $this->logConflicts($correlationId, $type, $b24Id, $lastochkaId, $resolution['conflicts'], 'lastochka');
         $fields = $this->mapper->fromCanonical($type, $merged, 'b24');
@@ -703,7 +759,7 @@ final class SyncEngine
         $sentHash = Schema::hash($type, $merged);
 
         $this->renewLock($touch);
-        $this->map->upsert($type, $b24Id, $lastochkaId, $sentHash, $hash, 'lastochka_to_b24', $version);
+        $this->map->upsert($type, $b24Id, $lastochkaId, $sentHash, $hash, 'lastochka_to_b24', $version, $eventAt);
         $this->log->add($correlationId, 'lastochka_to_b24', $type, $b24Id, $lastochkaId, 'updated', 'ok');
 
         $this->logger->info('Сущность обновлена в Битрикс24 из «Ласточки»', [
@@ -726,6 +782,7 @@ final class SyncEngine
         string $correlationId,
         string $hash,
         ?int $version = null,
+        ?string $eventAt = null,
         ?callable $touch = null
     ): array {
         $fields = $this->mapper->fromCanonical($type, $canonical, 'b24');
@@ -773,7 +830,7 @@ final class SyncEngine
         $sentHash = Schema::hash($type, $canonical);
 
         $this->renewLock($touch);
-        $this->map->upsert($type, $b24Id, $lastochkaId, $sentHash, $hash, 'lastochka_to_b24', $version);
+        $this->map->upsert($type, $b24Id, $lastochkaId, $sentHash, $hash, 'lastochka_to_b24', $version, $eventAt);
         $this->log->add($correlationId, 'lastochka_to_b24', $type, $b24Id, $lastochkaId, 'created', 'ok');
 
         $this->logger->info('Сущность создана в Битрикс24 из «Ласточки»', [
@@ -947,6 +1004,7 @@ final class SyncEngine
                     'entity_type' => $type,
                     'entity_id' => (string) $id,
                     'action' => 'pull',
+                    'event_at' => $updatedAt !== '' ? $updatedAt : null,
                     'correlation_id' => Uuid::v4(),
                 ],
                 $dedupeKey
@@ -1301,6 +1359,19 @@ final class SyncEngine
 
         if ($errors !== []) {
             throw new SyncException("Некорректные данные {$type}: " . implode('; ', $errors));
+        }
+    }
+
+    private function eventTimestamp(?string $value): ?\DateTimeImmutable
+    {
+        if ($value === null || trim($value) === '') {
+            return null;
+        }
+
+        try {
+            return new \DateTimeImmutable($value);
+        } catch (\Throwable) {
+            return null;
         }
     }
 

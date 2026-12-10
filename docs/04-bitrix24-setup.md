@@ -118,7 +118,7 @@
 | `UF_CRM_SHIPMENT_ID` | string | ID отправки (бизнес-ID) |
 | `UF_CRM_SHIPMENT_NUMBER` | string | № отправки |
 | `UF_CRM_BATCH_NUMBER` | string | № партии |
-| `UF_CRM_CARRIER_ID` | string | ID ТК |
+| `UF_CRM_CARRIER_ID` | string | Транспортная компания (в контракте — `transport_company`) |
 | `UF_CRM_ROUTE` | string | Маршрут |
 | `UF_CRM_WEIGHT_KG` | double | Вес, кг |
 | `UF_CRM_RELATED_SHIPMENT_ID` | string | Связанная отправка (возврат) |

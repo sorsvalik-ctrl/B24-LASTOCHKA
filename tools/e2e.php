@@ -149,7 +149,8 @@ if (($shipment['shipment_id'] ?? '') !== 'SH-201'
     || ($shipment['client_id'] ?? '') !== $company['id']
     || ($shipment['client_external_id'] ?? '') !== '101'
     || ($shipment['batch_number'] ?? '') !== '0012'
-    || ($shipment['carrier_id'] ?? '') !== 'TK-7'
+    || ($shipment['transport_company'] ?? '') !== 'TK-7'
+    || (float) ($shipment['weight'] ?? 0) !== 1250.5
 ) {
     fwrite(STDERR, 'Данные отправки не совпадают: ' . json_encode($shipment, JSON_UNESCAPED_UNICODE) . "\n");
     exit(1);

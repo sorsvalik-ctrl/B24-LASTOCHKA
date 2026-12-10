@@ -18,11 +18,41 @@ $stages = require __DIR__ . '/stages.php';
 
 $counterpartyFields = [
     'name' => ['b24' => 'TITLE', 'lastochka' => 'name', 'transform' => 'trim'],
-    'clientStatus' => ['b24' => 'UF_CRM_CLIENT_STATUS', 'lastochka' => 'status', 'transform' => 'trim'],
-    'inn' => ['b24' => 'UF_CRM_INN', 'lastochka' => 'inn', 'transform' => 'digits'],
-    'kpp' => ['b24' => 'UF_CRM_KPP', 'lastochka' => 'kpp', 'transform' => 'digits'],
-    'contract' => ['b24' => 'UF_CRM_CONTRACT', 'lastochka' => 'contract', 'transform' => 'trim'],
-    'address' => ['b24' => 'UF_CRM_ADDRESS', 'lastochka' => 'address', 'transform' => 'trim'],
+    'clientStatus' => [
+        'b24' => 'UF_CRM_CLIENT_STATUS',
+        'lastochka' => 'status',
+        'transform' => 'trim',
+        'write_null' => ['b24' => true, 'lastochka' => false],
+        'null_value' => ['b24' => ''],
+    ],
+    'inn' => [
+        'b24' => 'UF_CRM_INN',
+        'lastochka' => 'inn',
+        'transform' => 'digits',
+        'write_null' => ['b24' => true, 'lastochka' => false],
+        'null_value' => ['b24' => ''],
+    ],
+    'kpp' => [
+        'b24' => 'UF_CRM_KPP',
+        'lastochka' => 'kpp',
+        'transform' => 'digits',
+        'write_null' => ['b24' => true, 'lastochka' => false],
+        'null_value' => ['b24' => ''],
+    ],
+    'contract' => [
+        'b24' => 'UF_CRM_CONTRACT',
+        'lastochka' => 'contract',
+        'transform' => 'trim',
+        'write_null' => ['b24' => true, 'lastochka' => false],
+        'null_value' => ['b24' => ''],
+    ],
+    'address' => [
+        'b24' => 'UF_CRM_ADDRESS',
+        'lastochka' => 'address',
+        'transform' => 'trim',
+        'write_null' => ['b24' => true, 'lastochka' => false],
+        'null_value' => ['b24' => ''],
+    ],
     'b24Id' => [
         'b24' => 'ID',
         'lastochka' => 'external_id',
@@ -53,8 +83,20 @@ $counterpartyFields = [
 $contactFields = [
     'lastName' => ['b24' => 'LAST_NAME', 'lastochka' => 'last_name', 'transform' => 'trim'],
     'firstName' => ['b24' => 'NAME', 'lastochka' => 'first_name', 'transform' => 'trim'],
-    'middleName' => ['b24' => 'SECOND_NAME', 'lastochka' => 'middle_name', 'transform' => 'trim'],
-    'position' => ['b24' => 'POST', 'lastochka' => 'position', 'transform' => 'trim'],
+    'middleName' => [
+        'b24' => 'SECOND_NAME',
+        'lastochka' => 'middle_name',
+        'transform' => 'trim',
+        'write_null' => ['b24' => true, 'lastochka' => false],
+        'null_value' => ['b24' => ''],
+    ],
+    'position' => [
+        'b24' => 'POST',
+        'lastochka' => 'position',
+        'transform' => 'trim',
+        'write_null' => ['b24' => true, 'lastochka' => false],
+        'null_value' => ['b24' => ''],
+    ],
     'phone' => [
         'b24' => 'PHONE',
         'lastochka' => 'phone',
@@ -122,9 +164,21 @@ $shipmentFields = [
         'transform' => 'string',
     ],
     'batchNumber' => ['b24' => 'UF_CRM_BATCH_NUMBER', 'lastochka' => 'batch_number', 'transform' => 'string'],
-    'carrierId' => ['b24' => 'UF_CRM_CARRIER_ID', 'lastochka' => 'carrier_id', 'transform' => 'string'],
+    // В контракте полного снимка поле называется transport_company.
+    // carrier_id оставлен как исторический синоним для чтения.
+    'carrierId' => [
+        'b24' => 'UF_CRM_CARRIER_ID',
+        'lastochka' => ['transport_company', 'carrier_id'],
+        'transform' => 'trim',
+    ],
     'route' => ['b24' => 'UF_CRM_ROUTE', 'lastochka' => 'route', 'transform' => 'trim'],
-    'weightKg' => ['b24' => 'UF_CRM_WEIGHT_KG', 'lastochka' => 'weight_kg', 'transform' => 'money'],
+    // В контракте полного снимка поле называется weight.
+    // weight_kg оставлен как исторический синоним для чтения.
+    'weightKg' => [
+        'b24' => 'UF_CRM_WEIGHT_KG',
+        'lastochka' => ['weight', 'weight_kg'],
+        'transform' => 'money',
+    ],
     'amount' => ['b24' => 'OPPORTUNITY', 'lastochka' => 'amount', 'transform' => 'money'],
     'currency' => ['b24' => 'CURRENCY_ID', 'lastochka' => 'currency', 'transform' => 'upper'],
     // Статус отправки = стадия сделки. Карта — в config/stages.php.

@@ -237,9 +237,9 @@ test('Отправка из Битрикс24 связывается с клие�
     TestCase::assertSame($lastochkaClientId, $shipment['client_id']);
     TestCase::assertSame('101', $shipment['client_external_id']);
     TestCase::assertSame('0012', $shipment['batch_number']);
-    TestCase::assertSame('TK-7', $shipment['carrier_id']);
+    TestCase::assertSame('TK-7', $shipment['transport_company']);
     TestCase::assertSame('Минск → Москва', $shipment['route']);
-    TestCase::assertSame(1250.5, $shipment['weight_kg']);
+    TestCase::assertSame(1250.5, $shipment['weight']);
     TestCase::assertSame(3200.5, $shipment['amount']);
     TestCase::assertSame('BYN', $shipment['currency']);
     TestCase::assertSame('В Пути', $shipment['status']);

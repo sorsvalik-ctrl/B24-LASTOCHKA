@@ -33,12 +33,22 @@ final class Mapper
                 continue;
             }
 
-            $path = $spec[$system] ?? null;
-            if (!is_string($path) || $path === '') {
+            $paths = $this->paths($spec[$system] ?? null);
+
+            if ($paths === []) {
                 continue;
             }
 
-            $value = self::get($source, $path);
+            [$exists, $value] = $this->firstPresent($source, $paths);
+
+            // Явный null — это команда очистки поля, а не отсутствие
+            // значения. Отсутствующее необязательное поле не попадает в
+            // каноническую модель и не затирает существующее значение.
+            if ($exists && $value === null) {
+                $canonical[$name] = null;
+                continue;
+            }
+
             $value = $this->transformer->apply($value, $spec['transform'] ?? null, $system, 'read');
 
             $default = $this->pickSystemValue($spec['default'] ?? null, $system);
@@ -46,7 +56,7 @@ final class Mapper
                 $value = $default;
             }
 
-            if ($value !== null) {
+            if ($exists || $value !== null) {
                 $canonical[$name] = $value;
             }
         }
@@ -89,15 +99,36 @@ final class Mapper
                 continue;
             }
 
-            $path = $spec[$system] ?? null;
-            if (!is_string($path) || $path === '') {
+            $paths = $this->paths($spec[$system] ?? null);
+
+            if ($paths === []) {
                 continue;
             }
 
+            $path = $paths[0];
             $value = $canonical[$name] ?? null;
+
+            if ($value === null) {
+                $writeNull = $spec['write_null'] ?? false;
+
+                if (is_array($writeNull)) {
+                    $writeNull = $writeNull[$system] ?? false;
+                }
+
+                if ($writeNull !== true) {
+                    continue;
+                }
+
+                // Правило очистки задаётся в маппинге: для строк B24 это
+                // пустая строка, для мультиполей — пустой массив.
+                self::set($result, $path, $this->pickSystemValue($spec['null_value'] ?? null, $system));
+
+                continue;
+            }
+
             $value = $this->transformer->apply($value, $spec['transform'] ?? null, $system, 'write');
 
-            if ($value === null && !($spec['write_null'] ?? false)) {
+            if ($value === null) {
                 continue;
             }
 
@@ -130,12 +161,80 @@ final class Mapper
         $config = $this->systemConfig($entityType, $system);
 
         foreach (($config['fields'] ?? []) as $canonical => $spec) {
-            if (is_array($spec) && ($spec[$system] ?? null) === $fieldName) {
+            if (is_array($spec) && in_array($fieldName, $this->paths($spec[$system] ?? null), true)) {
                 return (string) $canonical;
             }
         }
 
         return null;
+    }
+
+    /**
+     * Поле в системе может быть задано строкой или списком синонимов.
+     * Первый путь используется для записи, все — для чтения.
+     *
+     * @return list<string>
+     */
+    private function paths(mixed $value): array
+    {
+        if (is_string($value) && $value !== '') {
+            return [$value];
+        }
+
+        if (!is_array($value)) {
+            return [];
+        }
+
+        $paths = [];
+
+        foreach ($value as $path) {
+            if (is_string($path) && $path !== '') {
+                $paths[] = $path;
+            }
+        }
+
+        return array_values(array_unique($paths));
+    }
+
+    /**
+     * @param array<string, mixed> $source
+     * @param list<string> $paths
+     * @return array{0: bool, 1: mixed}
+     */
+    private function firstPresent(array $source, array $paths): array
+    {
+        foreach ($paths as $path) {
+            [$exists, $value] = self::getWithPresence($source, $path);
+
+            if ($exists) {
+                return [true, $value];
+            }
+        }
+
+        return [false, null];
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     * @return array{0: bool, 1: mixed}
+     */
+    private static function getWithPresence(array $data, string $path): array
+    {
+        if (array_key_exists($path, $data)) {
+            return [true, $data[$path]];
+        }
+
+        $current = $data;
+
+        foreach (explode('.', $path) as $segment) {
+            if (!is_array($current) || !array_key_exists($segment, $current)) {
+                return [false, null];
+            }
+
+            $current = $current[$segment];
+        }
+
+        return [true, $current];
     }
 
     /**

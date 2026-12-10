@@ -50,7 +50,8 @@ final class MapRepository
         ?string $b24Hash = null,
         ?string $lastochkaHash = null,
         ?string $direction = null,
-        ?int $lastochkaVersion = null
+        ?int $lastochkaVersion = null,
+        ?string $lastochkaEventAt = null
     ): int {
         $existing = null;
 
@@ -74,6 +75,7 @@ final class MapRepository
                 'last_direction' => $direction,
                 'last_source' => $direction,
                 'lastochka_version' => $lastochkaVersion,
+                'lastochka_event_at' => $lastochkaEventAt,
                 'last_synced_at' => $now,
                 'created_at' => $now,
                 'updated_at' => $now,
@@ -110,6 +112,10 @@ final class MapRepository
             $fields['lastochka_version'] = $lastochkaVersion;
         }
 
+        if ($lastochkaEventAt !== null) {
+            $fields['lastochka_event_at'] = $lastochkaEventAt;
+        }
+
         $assignments = implode(', ', array_map(static fn (string $column): string => "{$column} = :{$column}", array_keys($fields)));
         $fields['id'] = (int) $existing['id'];
 
@@ -123,6 +129,14 @@ final class MapRepository
         $this->db->execute(
             'UPDATE entity_map SET lastochka_version = :version, updated_at = :updated_at WHERE id = :id',
             ['version' => $version, 'updated_at' => Clock::now(), 'id' => $id]
+        );
+    }
+
+    public function saveLastochkaEventAt(int $id, string $eventAt): void
+    {
+        $this->db->execute(
+            'UPDATE entity_map SET lastochka_event_at = :event_at, updated_at = :updated_at WHERE id = :id',
+            ['event_at' => $eventAt, 'updated_at' => Clock::now(), 'id' => $id]
         );
     }
 

@@ -242,11 +242,19 @@ final class Worker
             } else {
                 $action = isset($payload['action']) && is_string($payload['action']) ? $payload['action'] : 'update';
                 $version = isset($payload['version']) && is_numeric($payload['version']) ? (int) $payload['version'] : null;
+                $eventAt = isset($payload['timestamp']) && is_string($payload['timestamp'])
+                    ? $payload['timestamp']
+                    : null;
+
+                // Восстановление намеренно идёт через GET к API «Ласточки»,
+                // а не через сохранённый payload: payload может быть
+                // замаскирован (EVENT_PAYLOAD_MODE=masked).
                 $job = $this->engine->planLastochkaEvent([
                     'entity_type' => $type,
                     'entity_id' => $id,
                     'action' => $action,
                     'version' => $version,
+                    'event_at' => $eventAt,
                 ]);
             }
 
@@ -315,14 +323,16 @@ final class Worker
                 (string) ($payload['entity_id'] ?? ''),
                 isset($payload['correlation_id']) ? (string) $payload['correlation_id'] : null,
                 isset($payload['action']) ? (string) $payload['action'] : null,
-                isset($payload['version']) && is_numeric($payload['version']) ? (int) $payload['version'] : null
+                isset($payload['version']) && is_numeric($payload['version']) ? (int) $payload['version'] : null,
+                isset($payload['event_at']) && is_string($payload['event_at']) ? $payload['event_at'] : null
             ),
             'lastochka.payload.sync' => $this->engine->syncFromLastochkaPayload(
                 $type,
                 is_array($payload['payload'] ?? null) ? $payload['payload'] : [],
                 isset($payload['correlation_id']) ? (string) $payload['correlation_id'] : null,
                 isset($payload['action']) ? (string) $payload['action'] : null,
-                isset($payload['version']) && is_numeric($payload['version']) ? (int) $payload['version'] : null
+                isset($payload['version']) && is_numeric($payload['version']) ? (int) $payload['version'] : null,
+                isset($payload['event_at']) && is_string($payload['event_at']) ? $payload['event_at'] : null
             ),
             'b24.pull' => [
                 'pulled' => $this->engine->pullB24(

@@ -5,7 +5,7 @@ declare(strict_types=1);
 use Firmova\LastochkaB24\Storage\Database;
 use Firmova\LastochkaB24\Storage\Migrator;
 
-test('Миграции: обновление существующей SQLite-базы до 005', static function (): void {
+test('Миграции: обновление существующей SQLite-базы до 006', static function (): void {
     $path = sys_get_temp_dir() . '/lastochka-migrate-' . bin2hex(random_bytes(6)) . '.sqlite';
     $dir = sys_get_temp_dir() . '/lastochka-migrations-' . bin2hex(random_bytes(6));
     mkdir($dir, 0775, true);
@@ -15,7 +15,7 @@ test('Миграции: обновление существующей SQLite-б�
     sort($files);
 
     foreach ($files as $file) {
-        if (str_contains(basename($file), '005_')) {
+        if (str_contains(basename($file), '005_') || str_contains(basename($file), '006_')) {
             continue;
         }
 
@@ -28,10 +28,11 @@ test('Миграции: обновление существующей SQLite-б�
     $first = $migrator->migrate($dir);
     TestCase::assertCount(4, $first);
 
-    // Добавляем новую миграцию и применяем поверх существующей базы.
+    // Добавляем новые миграции и применяем поверх существующей базы.
     copy($source . '/005_inbox_outbox_and_fencing.sql', $dir . '/005_inbox_outbox_and_fencing.sql');
+    copy($source . '/006_lastochka_event_at.sql', $dir . '/006_lastochka_event_at.sql');
     $second = $migrator->migrate($dir);
-    TestCase::assertSame(['005_inbox_outbox_and_fencing'], $second);
+    TestCase::assertSame(['005_inbox_outbox_and_fencing', '006_lastochka_event_at'], $second);
 
     $jobColumns = array_column($db->fetchAll('PRAGMA table_info(jobs)'), 'name');
     TestCase::assertTrue(in_array('event_id', $jobColumns, true));
@@ -40,6 +41,9 @@ test('Миграции: обновление существующей SQLite-б�
 
     $eventColumns = array_column($db->fetchAll('PRAGMA table_info(events)'), 'name');
     TestCase::assertTrue(in_array('queued_at', $eventColumns, true));
+
+    $mapColumns = array_column($db->fetchAll('PRAGMA table_info(entity_map)'), 'name');
+    TestCase::assertTrue(in_array('lastochka_event_at', $mapColumns, true));
 
     $tables = array_column(
         $db->fetchAll("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"),
@@ -68,4 +72,10 @@ test('Миграции: для MySQL есть парная миграция 005'
     TestCase::assertStringContains('lease_token', $sql);
     TestCase::assertStringContains('sync_locks', $sql);
     TestCase::assertStringContains('conflict_log', $sql);
+});
+
+test('Миграции: для MySQL есть парная миграция 006', static function (): void {
+    $sql = (string) file_get_contents(APP_ROOT . '/migrations/mysql/006_lastochka_event_at.sql');
+
+    TestCase::assertStringContains('lastochka_event_at', $sql);
 });

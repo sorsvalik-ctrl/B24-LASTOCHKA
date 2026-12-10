@@ -14,6 +14,8 @@
 
 > Полная техническая документация по текущей реализации:
 > [docs/11-implementation-reference.md](docs/11-implementation-reference.md).
+> Приём полных снимков company/contact/shipment:
+> [docs/13-full-snapshot.md](docs/13-full-snapshot.md).
 
 ```
 ┌──────────────────┐        исходящий вебхук        ┌─────────────────────┐
@@ -47,7 +49,7 @@
   владельцы полей.
 - Миграции SQLite/MySQL, журнал синхронизации, healthcheck.
 - Мок API «Ласточки» и end-to-end проверка по HTTP.
-- 211 автотестов (unit + integration).
+- 230 автотестов (unit + integration).
 - Документация: архитектура, контракт данных, требования к API «Ласточки»,
   настройка Битрикс24, runbook, тест-план, оценка.
 

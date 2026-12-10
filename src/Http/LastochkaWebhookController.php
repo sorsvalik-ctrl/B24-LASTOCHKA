@@ -73,6 +73,17 @@ final class LastochkaWebhookController
             return;
         }
 
+        $validationError = $this->normalizer->validateEnvelope($payload);
+
+        if ($validationError !== null) {
+            $this->logger->warning('Отклонён вебхук «Ласточки»: некорректный конверт события', [
+                'reason' => $validationError,
+            ]);
+            JsonResponse::send(400, ['status' => 'bad_request', 'reason' => $validationError]);
+
+            return;
+        }
+
         $event = $this->normalizer->normalize($payload);
 
         if ($event === null) {
@@ -103,6 +114,7 @@ final class LastochkaWebhookController
                 'entity_id' => $event['entity_id'],
                 'action' => $event['action'],
                 'version' => $event['version'],
+                'event_at' => $event['occurred_at'],
                 'payload' => $entityPayload,
             ]);
         } else {
@@ -111,6 +123,7 @@ final class LastochkaWebhookController
                 'entity_id' => $event['entity_id'],
                 'action' => $event['action'],
                 'version' => $event['version'],
+                'event_at' => $event['occurred_at'],
             ]);
         }
 
@@ -220,10 +233,22 @@ final class LastochkaWebhookController
      */
     private function extractEntityPayload(array $payload): ?array
     {
+        $contractEnvelope = array_key_exists('entity_type', $payload);
+
         foreach (['data', 'payload', 'object', 'record', 'item'] as $key) {
             $candidate = $payload[$key] ?? null;
 
-            if (is_array($candidate) && !array_is_list($candidate) && count($candidate) > 1) {
+            if (!is_array($candidate) || array_is_list($candidate)) {
+                continue;
+            }
+
+            // В согласованном контракте data — полный снимок, даже если
+            // необязательных полей нет. Для deleted достаточно id.
+            if ($contractEnvelope && isset($candidate['id'])) {
+                return $candidate;
+            }
+
+            if (count($candidate) > 1) {
                 return $candidate;
             }
         }

@@ -173,9 +173,9 @@ test('Маппинг отправки → Ласточка', static function ():
     TestCase::assertSame('101', $payload['client_external_id']);
     TestCase::assertSame('LO-COU-1', $payload['client_id']);
     TestCase::assertSame('0012', $payload['batch_number']);
-    TestCase::assertSame('TK-7', $payload['carrier_id']);
+    TestCase::assertSame('TK-7', $payload['transport_company']);
     TestCase::assertSame('Минск → Москва', $payload['route']);
-    TestCase::assertSame(1250.5, $payload['weight_kg']);
+    TestCase::assertSame(1250.5, $payload['weight']);
     TestCase::assertSame(3200.5, $payload['amount']);
     TestCase::assertSame('BYN', $payload['currency']);
     TestCase::assertSame('В Пути', $payload['status']);

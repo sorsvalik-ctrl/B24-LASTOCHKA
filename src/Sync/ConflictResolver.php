@@ -47,14 +47,19 @@ final class ConflictResolver
      *   conflicts: list<array{field: string, incoming: mixed, existing: mixed, winner: string, reason: string}>
      * }
      */
-    public function resolveWithReport(string $entityType, array $incoming, array $existing, string $source): array
-    {
+    public function resolveWithReport(
+        string $entityType,
+        array $incoming,
+        array $existing,
+        string $source,
+        ?string $strategyOverride = null
+    ): array {
         if ($existing === []) {
             return ['data' => $incoming, 'conflicts' => []];
         }
 
         $settings = $this->config[$entityType] ?? [];
-        $strategy = (string) ($settings['strategy'] ?? 'newest_wins');
+        $strategy = $strategyOverride ?? (string) ($settings['strategy'] ?? 'newest_wins');
         $owners = is_array($settings['field_owners'] ?? null) ? $settings['field_owners'] : [];
         $skew = isset($settings['clock_skew_seconds'])
             ? max(0, (int) $settings['clock_skew_seconds'])
@@ -91,9 +96,15 @@ final class ConflictResolver
                 [$winner, $reason] = $this->choose($strategy, $incoming, $existing, $hasIncoming, $hasExisting, $skew);
 
                 if ($winner === 'incoming') {
-                    $result[$field] = $incoming[$field] ?? ($existing[$field] ?? null);
+                    // Явный null — это очистка поля. Нельзя подменять его
+                    // существующим значением через ??.
+                    $result[$field] = $hasIncoming
+                        ? $incoming[$field]
+                        : ($existing[$field] ?? null);
                 } else {
-                    $result[$field] = $existing[$field] ?? ($incoming[$field] ?? null);
+                    $result[$field] = $hasExisting
+                        ? $existing[$field]
+                        : ($incoming[$field] ?? null);
                 }
             }
 
