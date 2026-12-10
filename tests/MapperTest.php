@@ -217,6 +217,26 @@ test('Статус «Завершен» маппится в стадию C1:WON 
     TestCase::assertSame('C2:WON', $b24Payload['STAGE_ID']);
 });
 
+test('Статус «Принят» маппится в C2:NEW, «Новый» остаётся синонимом', static function (): void {
+    $accepted = mapper()->toCanonical(EntityType::SHIPMENT, [
+        'id' => '15',
+        'status' => 'Принят',
+    ], 'lastochka');
+    TestCase::assertSame('new', $accepted['status']);
+
+    $legacy = mapper()->toCanonical(EntityType::SHIPMENT, [
+        'id' => '16',
+        'status' => 'Новый',
+    ], 'lastochka');
+    TestCase::assertSame('new', $legacy['status']);
+
+    $b24Payload = mapper()->fromCanonical(EntityType::SHIPMENT, $accepted, 'b24');
+    TestCase::assertSame('C2:NEW', $b24Payload['STAGE_ID']);
+
+    $lastochkaPayload = mapper()->fromCanonical(EntityType::SHIPMENT, $accepted, 'lastochka');
+    TestCase::assertSame('Принят', $lastochkaPayload['status']);
+});
+
 test('Список полей для crm.*.list минимален', static function (): void {
     $fields = mapper()->b24SelectFields(EntityType::SHIPMENT);
 

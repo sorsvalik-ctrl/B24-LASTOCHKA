@@ -328,6 +328,26 @@ test('Полный снимок: created отправки связывает е�
     TestCase::assertSame('C2:EXECUTING', $shipment['STAGE_ID']);
 });
 
+test('Полный снимок: статус «Принят» создаёт сделку на стадии C2:NEW', static function (): void {
+    $ctx = fullSnapshotSetup();
+
+    fullSnapshotAccept($ctx, fullSnapshotEnvelope('company', 'created', 'evt-company-7', '2026-12-10T07:08:00Z', companySnapshot()));
+    fullSnapshotRunWorker($ctx);
+
+    fullSnapshotAccept($ctx, fullSnapshotEnvelope(
+        'shipment',
+        'created',
+        'evt-shipment-accepted',
+        '2026-12-10T07:12:00Z',
+        shipmentSnapshot(['status' => 'Принят'])
+    ));
+    $stats = fullSnapshotRunWorker($ctx);
+    TestCase::assertSame(1, $stats['done']);
+
+    $shipment = array_values($ctx['b24']->dump()['shipment'])[0];
+    TestCase::assertSame('C2:NEW', $shipment['STAGE_ID']);
+});
+
 test('Полный снимок: updated компании обновляет поля и сохраняет отсутствующие', static function (): void {
     $ctx = fullSnapshotSetup();
 

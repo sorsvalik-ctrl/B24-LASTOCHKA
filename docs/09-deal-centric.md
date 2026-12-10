@@ -105,7 +105,7 @@ SYNC_DIR_SHIPMENT=lastochka_to_b24
 
 | Статус «Ласточки» | Код | Стадия B24 |
 |---|---|---|
-| Новый | `new` | `C2:NEW` |
+| Принят (синоним — `Новый`) | `new` | `C2:NEW` |
 | В Пути | `in_transit` | `C2:EXECUTING` |
 | Завершен | `completed` | `C2:WON` |
 
