@@ -48,10 +48,11 @@ include __DIR__ . '/_header.php';
             <?= View::e($titles[$entity] ?? $entity) ?>
         </a>
     <?php endforeach; ?>
+    <a class="btn small" href="<?= View::e($base) ?>/fields/check">Проверить в B24</a>
     <?php if ($canEdit): ?>
-        <span class="badge ok" style="margin-left:auto;">источник: база данных</span>
+        <span class="badge ok">источник: база данных</span>
     <?php else: ?>
-        <span class="badge info" style="margin-left:auto;">источник: config/mapping.php</span>
+        <span class="badge info">источник: config/mapping.php</span>
     <?php endif; ?>
 </div>
 

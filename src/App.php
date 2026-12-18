@@ -460,6 +460,20 @@ final class App
         return new AdminMappingActions($this->mappingRepository(), $this->adminAudit());
     }
 
+    /**
+     * Проверка полей в Битрикс24. Создаётся только по запросу из панели:
+     * конструктор не обращается к сети, но RestClient требует настроенный
+     * входящий вебхук и может бросить исключение.
+     */
+    public function fieldChecker(): \Firmova\LastochkaB24\Admin\FieldChecker
+    {
+        return \Firmova\LastochkaB24\Admin\FieldChecker::fromRest(
+            $this->rest(),
+            $this->mappingInspector(),
+            $this->logger()->error(...)
+        );
+    }
+
     public function adminActions(): AdminActions
     {
         return new AdminActions($this->jobs(), $this->locks(), $this->adminAudit());
@@ -484,7 +498,8 @@ final class App
             $this->logger(),
             $this->config(),
             $this->mappingInspector(),
-            $this->adminMappingActions()
+            $this->adminMappingActions(),
+            fn (): \Firmova\LastochkaB24\Admin\FieldChecker => $this->fieldChecker()
         );
     }
 }

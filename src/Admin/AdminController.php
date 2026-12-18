@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Firmova\LastochkaB24\Admin;
 
+use Firmova\LastochkaB24\Admin\AdminMappingActions;
+use Firmova\LastochkaB24\Admin\FieldChecker;
 use Firmova\LastochkaB24\Diagnostics\Monitor;
 use Firmova\LastochkaB24\Storage\Repository\AdminAuditRepository;
 use Firmova\LastochkaB24\Storage\Repository\ConflictLogRepository;
@@ -46,7 +48,9 @@ final class AdminController
         private readonly Logger $logger,
         private readonly Config $config,
         private readonly MappingInspector $mapping,
-        private readonly AdminMappingActions $mappingActions
+        private readonly AdminMappingActions $mappingActions,
+        /** @var \Closure(): FieldChecker */
+        private readonly \Closure $checkerFactory
     ) {
     }
 
@@ -150,6 +154,10 @@ final class AdminController
 
             case '/fields':
                 $this->fieldsPage($user);
+                break;
+
+            case '/fields/check':
+                $this->fieldsCheckPage($user);
                 break;
 
             default:
@@ -276,6 +284,49 @@ final class AdminController
         ]);
     }
 
+    private function fieldsCheckPage(AdminUser $user): void
+    {
+        $requested = (string) ($_GET['entity'] ?? '');
+        $entities = $this->mapping->entities();
+
+        $checker = null;
+        $error = null;
+        $results = [];
+
+        try {
+            $checker = $this->checker();
+        } catch (\Throwable $e) {
+            // Нет входящего вебхука или REST недоступен — показываем
+            // причину, а не страницу ошибки.
+            $error = $e->getMessage();
+        }
+
+        if ($checker !== null) {
+            if (in_array($requested, $entities, true)) {
+                $results = [$checker->check($requested)];
+            } else {
+                $results = $checker->checkAll();
+            }
+        }
+
+        $this->renderView('fields_check', $this->baseView($user) + [
+            'title' => 'Проверка полей в Битрикс24',
+            'nav' => 'fields',
+            'entities' => $entities,
+            'requested' => $requested,
+            'results' => $results,
+            'error' => $error,
+        ]);
+    }
+
+    private function checker(): FieldChecker
+    {
+        return ($this->checkerFactory)();
+    }
+
+    /**
+     * Экран «Поля»: таблица, правка поля, карта статусов.
+     */
     private function fieldsPage(AdminUser $user): void
     {
         $entities = $this->mapping->entities();
