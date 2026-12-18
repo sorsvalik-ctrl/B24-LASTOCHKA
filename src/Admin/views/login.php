@@ -7,15 +7,6 @@ use Firmova\LastochkaB24\Admin\View;
 /** @var string $error */
 /** @var string $base */
 ?>
-<!doctype html>
-<html lang="ru">
-<head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Вход в панель · Ласточка · Битрикс24</title>
-    <link rel="stylesheet" href="<?= View::e($base) ?>/assets/admin.css">
-</head>
-<body>
 <div class="login-wrap">
     <form class="login-card" method="post" action="<?= View::e($base) ?>/login">
         <div class="brand"><span class="brand-dot"></span><?= View::e($brand ?? 'Ласточка · Битрикс24') ?></div>
@@ -36,5 +27,3 @@ use Firmova\LastochkaB24\Admin\View;
         <button class="btn primary" type="submit">Войти</button>
     </form>
 </div>
-</body>
-</html>

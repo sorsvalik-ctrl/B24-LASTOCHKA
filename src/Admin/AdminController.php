@@ -642,8 +642,9 @@ final class AdminController
     private function render(int $status, string $message, array $data): void
     {
         http_response_code($status);
-        $this->echoHead($data + ['title' => (string) $status]);
-        echo '<div class="card"><h2>' . View::e($message) . '</h2><p><a class="btn" href="' . View::e(self::BASE) . '">На главную</a></p></div>';
+        $this->echoHead($data + ['title' => (string) $status, 'navKey' => 'login']);
+        echo '<div class="login-wrap"><div class="login-card"><div class="flash error">'
+            . View::e($message) . '</div><a class="btn" href="' . View::e(self::BASE) . '">На главную</a></div></div>';
         $this->echoFoot();
     }
 
@@ -654,11 +655,13 @@ final class AdminController
     {
         $title = (string) ($data['title'] ?? '') . ' · Панель интеграции';
         $base = self::BASE;
+        // Страница входа без шапки и навигации — отдельный класс body.
+        $bodyClass = (string) ($data['navKey'] ?? '') === 'login' ? 'login' : '';
         echo '<!doctype html><html lang="ru"><head><meta charset="utf-8">';
         echo '<meta name="viewport" content="width=device-width, initial-scale=1">';
         echo '<title>' . View::e($title) . '</title>';
         echo '<link rel="stylesheet" href="' . View::e($base) . '/assets/admin.css">';
-        echo '</head><body>';
+        echo '</head><body class="' . View::e($bodyClass) . '">';
     }
 
     private function echoFoot(): void

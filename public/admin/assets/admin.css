@@ -354,6 +354,10 @@ input:focus, select:focus { outline: 2px solid var(--green); outline-offset: 0; 
 
 /* ---------------------------------------------------------------- вход */
 
+body.login {
+  min-height: 100vh;
+}
+
 .login-wrap {
   min-height: 100vh;
   display: flex;
