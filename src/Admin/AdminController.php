@@ -105,6 +105,7 @@ final class AdminController
     public function markDisabled(): void
     {
         // Панель выключена: отвечаем 404, чтобы не подтверждать её наличие.
+        http_response_code(404);
         header('Content-Type: text/plain; charset=utf-8');
         echo "Not Found\n";
     }
