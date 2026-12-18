@@ -57,6 +57,9 @@ final class App
     private ?SyncEngine $syncEngine = null;
     private ?Worker $worker = null;
 
+    /** @var array<string, mixed>|null */
+    private ?array $mapping = null;
+
     public function __construct(?Config $config = null)
     {
         $this->config = $config;
@@ -252,11 +255,54 @@ final class App
             return $this->mapper;
         }
 
-        /** @var array<string, mixed> $mapping */
-        $mapping = require APP_ROOT . '/config/mapping.php';
-        $this->mapper = new Mapper($mapping);
+        $this->mapper = new Mapper($this->mapping());
 
         return $this->mapper;
+    }
+
+    /**
+     * Действующий маппинг: из БД, если он там сохранён, иначе из файла.
+     *
+     * Файл остаётся фолбэком: пустая таблица или недоступная база
+     * возвращают систему к прежнему поведению.
+     *
+     * @return array<string, mixed>
+     */
+    public function mapping(): array
+    {
+        if ($this->mapping !== null) {
+            return $this->mapping;
+        }
+
+        $fromDb = $this->mappingRepository()->load();
+
+        if ($fromDb !== []) {
+            return $this->mapping = $fromDb;
+        }
+
+        /** @var array<string, mixed> $fromFile */
+        $fromFile = require APP_ROOT . '/config/mapping.php';
+
+        return $this->mapping = $fromFile;
+    }
+
+    /**
+     * Карта статусов: из БД, если есть, иначе из файла.
+     *
+     * @return array{b24: array<string, string>, lastochka: array<string, string>, lastochka_write: array<string, string>}
+     */
+    public function stages(): array
+    {
+        $fromDb = $this->mappingRepository()->loadStages();
+
+        if ($fromDb['b24'] !== [] || $fromDb['lastochka'] !== []) {
+            return $fromDb;
+        }
+
+        /** @var array{b24: array<string, string>, lastochka: array<string, string>, lastochka_write: array<string, string>} $fromFile */
+        $fromFile = require APP_ROOT . '/config/stages.php';
+
+        return $fromFile;
     }
 
     public function syncEngine(): SyncEngine
@@ -400,10 +446,12 @@ final class App
 
     public function mappingInspector(): \Firmova\LastochkaB24\Admin\MappingInspector
     {
-        /** @var array<string, mixed> $mapping */
-        $mapping = require APP_ROOT . '/config/mapping.php';
+        return new \Firmova\LastochkaB24\Admin\MappingInspector($this->mapping());
+    }
 
-        return new \Firmova\LastochkaB24\Admin\MappingInspector($mapping);
+    public function mappingRepository(): \Firmova\LastochkaB24\Storage\Repository\MappingRepository
+    {
+        return new \Firmova\LastochkaB24\Storage\Repository\MappingRepository($this->db());
     }
 
     public function adminActions(): AdminActions

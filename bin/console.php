@@ -157,6 +157,41 @@ try {
             out(['snapshot_id' => $id, 'captured_at' => $snapshot['time']]);
             break;
 
+        case 'mapping:import':
+            // Перенос текущего config/mapping.php и config/stages.php в БД.
+            // Дальше источник правды — БД; файл остаётся фолбэком.
+            /** @var array<string, mixed> $mapping */
+            $mapping = require APP_ROOT . '/config/mapping.php';
+            /** @var array<string, mixed> $stages */
+            $stages = require APP_ROOT . '/config/stages.php';
+
+            $app->mappingRepository()->save($mapping, $stages);
+
+            $entities = 0;
+            $fields = 0;
+
+            foreach ($mapping as $config) {
+                $entities++;
+                $fields += count($config['b24']['fields'] ?? []);
+            }
+
+            out([
+                'imported' => [
+                    'entities' => $entities,
+                    'fields' => $fields,
+                    'statuses' => count($stages['b24'] ?? []) + count($stages['lastochka'] ?? []) + count($stages['lastochka_write'] ?? []),
+                ],
+            ]);
+            break;
+
+        case 'mapping:show':
+            out([
+                'populated' => $app->mappingRepository()->isPopulated(),
+                'entities' => array_keys($app->mapping()),
+                'stages' => $app->stages(),
+            ]);
+            break;
+
         case 'admin:hash':
             $password = (string) ($options['password'] ?? $positional[0] ?? '');
 
@@ -256,6 +291,8 @@ try {
                 . "  monitor                              метрики очереди и синхронизации\n"
                 . "  metrics:snapshot                     записать снимок метрик (для графиков)\n"
                 . "  admin:hash                           получить хеш пароля для ADMIN_USERS\n"
+                . "  mapping:import                       перенести маппинг из файла в БД\n"
+                . "  mapping:show                         показать действующий маппинг\n"
                 . "  events:cleanup [--days=N]            удалить только обработанные события\n"
                 . "  conflicts:list                       журнал конфликтов полей\n"
                 . "  reconcile [--limit=N]                диагностика расхождений ID\n"
