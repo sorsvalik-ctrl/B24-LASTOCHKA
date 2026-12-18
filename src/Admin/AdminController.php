@@ -45,7 +45,8 @@ final class AdminController
         private readonly ConflictLogRepository $conflicts,
         private readonly Logger $logger,
         private readonly Config $config,
-        private readonly MappingInspector $mapping
+        private readonly MappingInspector $mapping,
+        private readonly AdminMappingActions $mappingActions
     ) {
     }
 
@@ -284,8 +285,6 @@ final class AdminController
             $selected = $entities[0] ?? '';
         }
 
-        $stages = require APP_ROOT . '/config/stages.php';
-
         $this->renderView('fields', $this->baseView($user) + [
             'title' => 'Поля и маппинг',
             'nav' => 'fields',
@@ -293,7 +292,12 @@ final class AdminController
             'selected' => $selected,
             'summary' => $selected !== '' ? $this->mapping->summary($selected) : [],
             'fields' => $selected !== '' ? $this->mapping->fields($selected) : [],
-            'stages' => MappingInspector::stages((array) $stages),
+            'stages' => MappingInspector::stages($this->mapping->effectiveStages()),
+            'statusRows' => $this->mapping->statusRows('b24'),
+            'statusRowsLastochka' => $this->mapping->statusRows('lastochka'),
+            'statusRowsWrite' => $this->mapping->statusRows('lastochka_write'),
+            'dbPopulated' => $this->mapping->dbPopulated(),
+            'transforms' => AdminMappingActions::TRANSFORMS,
         ]);
     }
 
@@ -392,6 +396,21 @@ final class AdminController
             'job.kill' => $this->actions->killJob($user, $id, $this->ip()),
             'jobs.retry_all' => $this->actions->retryAll($user, $force, $this->ip()),
             'locks.release_expired' => $this->actions->releaseExpiredLocks($user, $this->ip()),
+            'mapping.field' => $this->mappingActions->updateField(
+                $user,
+                (string) ($_POST['entity'] ?? ''),
+                (string) ($_POST['canonical'] ?? ''),
+                $_POST,
+                $this->ip()
+            ),
+            'mapping.status.add' => $this->mappingActions->addStatus(
+                $user,
+                (string) ($_POST['kind'] ?? ''),
+                (string) ($_POST['source'] ?? ''),
+                (string) ($_POST['canonical'] ?? ''),
+                $this->ip()
+            ),
+            'mapping.status.delete' => $this->mappingActions->deleteStatus($user, $id, $this->ip()),
             default => ['ok' => false, 'message' => 'Неизвестное действие'],
         };
 

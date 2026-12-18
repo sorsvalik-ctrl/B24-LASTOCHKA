@@ -6,6 +6,7 @@ namespace Firmova\LastochkaB24;
 
 use Firmova\LastochkaB24\Admin\AdminActions;
 use Firmova\LastochkaB24\Admin\AdminAuth;
+use Firmova\LastochkaB24\Admin\AdminMappingActions;
 use Firmova\LastochkaB24\Admin\AdminQueries;
 use Firmova\LastochkaB24\Admin\AdminUser;
 use Firmova\LastochkaB24\Bitrix24\EntityGateway;
@@ -446,12 +447,17 @@ final class App
 
     public function mappingInspector(): \Firmova\LastochkaB24\Admin\MappingInspector
     {
-        return new \Firmova\LastochkaB24\Admin\MappingInspector($this->mapping());
+        return new \Firmova\LastochkaB24\Admin\MappingInspector($this->mapping(), $this->mappingRepository());
     }
 
     public function mappingRepository(): \Firmova\LastochkaB24\Storage\Repository\MappingRepository
     {
         return new \Firmova\LastochkaB24\Storage\Repository\MappingRepository($this->db());
+    }
+
+    public function adminMappingActions(): AdminMappingActions
+    {
+        return new AdminMappingActions($this->mappingRepository(), $this->adminAudit());
     }
 
     public function adminActions(): AdminActions
@@ -477,7 +483,8 @@ final class App
             $this->conflictLog(),
             $this->logger(),
             $this->config(),
-            $this->mappingInspector()
+            $this->mappingInspector(),
+            $this->adminMappingActions()
         );
     }
 }

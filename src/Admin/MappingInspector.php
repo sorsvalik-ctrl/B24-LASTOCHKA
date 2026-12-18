@@ -16,9 +16,45 @@ final class MappingInspector
     private array $mapping;
 
     /** @param array<string, mixed> $mapping */
-    public function __construct(array $mapping)
-    {
+    public function __construct(
+        array $mapping,
+        private readonly ?\Firmova\LastochkaB24\Storage\Repository\MappingRepository $repository = null
+    ) {
         $this->mapping = $mapping;
+    }
+
+    /**
+     * Действующая карта статусов (из БД, если есть, иначе из файла).
+     *
+     * @return array{b24: array<string, string>, lastochka: array<string, string>, lastochka_write: array<string, string>}
+     */
+    public function effectiveStages(): array
+    {
+        $fromDb = $this->repository?->loadStages() ?? ['b24' => [], 'lastochka' => [], 'lastochka_write' => []];
+
+        if ($fromDb['b24'] !== [] || $fromDb['lastochka'] !== []) {
+            return $fromDb;
+        }
+
+        /** @var array{b24: array<string, string>, lastochka: array<string, string>, lastochka_write: array<string, string>} $fromFile */
+        $fromFile = require APP_ROOT . '/config/stages.php';
+
+        return $fromFile;
+    }
+
+    /**
+     * Строки карты статусов с ID для форм редактирования.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function statusRows(string $kind): array
+    {
+        return $this->repository?->statuses($kind) ?? [];
+    }
+
+    public function dbPopulated(): bool
+    {
+        return $this->repository?->isPopulated() ?? false;
     }
 
     /**
