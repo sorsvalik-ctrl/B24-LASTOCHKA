@@ -18,6 +18,7 @@ $nav = [
     'locks' => ['/locks', 'Блокировки'],
     'sync' => ['/sync', 'Успешные'],
     'map' => ['/map', 'Карта ID'],
+    'fields' => ['/fields', 'Поля'],
 ];
 $active = (string) ($navKey ?? '');
 ?>

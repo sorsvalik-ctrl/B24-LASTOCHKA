@@ -398,6 +398,14 @@ final class App
         return new AdminQueries($this->db());
     }
 
+    public function mappingInspector(): \Firmova\LastochkaB24\Admin\MappingInspector
+    {
+        /** @var array<string, mixed> $mapping */
+        $mapping = require APP_ROOT . '/config/mapping.php';
+
+        return new \Firmova\LastochkaB24\Admin\MappingInspector($mapping);
+    }
+
     public function adminActions(): AdminActions
     {
         return new AdminActions($this->jobs(), $this->locks(), $this->adminAudit());
@@ -420,7 +428,8 @@ final class App
             $this->metricsSnapshots(),
             $this->conflictLog(),
             $this->logger(),
-            $this->config()
+            $this->config(),
+            $this->mappingInspector()
         );
     }
 }

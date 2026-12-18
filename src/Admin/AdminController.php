@@ -44,7 +44,8 @@ final class AdminController
         private readonly MetricsSnapshotRepository $snapshots,
         private readonly ConflictLogRepository $conflicts,
         private readonly Logger $logger,
-        private readonly Config $config
+        private readonly Config $config,
+        private readonly MappingInspector $mapping
     ) {
     }
 
@@ -144,6 +145,10 @@ final class AdminController
 
             case '/map':
                 $this->mapPage($user);
+                break;
+
+            case '/fields':
+                $this->fieldsPage($user);
                 break;
 
             default:
@@ -267,6 +272,28 @@ final class AdminController
             'cursors' => $this->queries->cursors(),
             'rateLimits' => $this->queries->rateLimits(),
             'snapshots' => $this->snapshots->recent(10),
+        ]);
+    }
+
+    private function fieldsPage(AdminUser $user): void
+    {
+        $entities = $this->mapping->entities();
+        $selected = (string) ($_GET['entity'] ?? '');
+
+        if (!in_array($selected, $entities, true)) {
+            $selected = $entities[0] ?? '';
+        }
+
+        $stages = require APP_ROOT . '/config/stages.php';
+
+        $this->renderView('fields', $this->baseView($user) + [
+            'title' => 'Поля и маппинг',
+            'nav' => 'fields',
+            'entities' => $entities,
+            'selected' => $selected,
+            'summary' => $selected !== '' ? $this->mapping->summary($selected) : [],
+            'fields' => $selected !== '' ? $this->mapping->fields($selected) : [],
+            'stages' => MappingInspector::stages((array) $stages),
         ]);
     }
 
