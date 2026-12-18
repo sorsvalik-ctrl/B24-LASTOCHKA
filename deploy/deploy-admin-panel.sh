@@ -45,13 +45,24 @@ echo "== 3/5 Миграции =="
 ssh "$HOST" "
   set -e
   cd ${APP_DIR}
-  sudo runuser -u www-data -- php bin/console.php migrate
+  CONTAINER_UID=\$(sudo docker run --rm php:8.3-fpm-alpine id -u www-data 2>/dev/null || echo 82)
+  sudo mkdir -p ${APP_DIR}/var/logs
+  sudo chown -R \"\${CONTAINER_UID}:\${CONTAINER_UID}\" ${APP_DIR}/var
+  sudo chmod -R 750 ${APP_DIR}/var
+  sudo docker compose run --rm app php bin/console.php migrate || \
+    sudo runuser -u www-data -- php bin/console.php migrate
 "
 
 echo "== 4/5 Перезапуск контейнеров =="
 ssh "$HOST" "
   set -e
   cd ${APP_DIR}
+  # bind-mount перекрывает каталог var/logs из образа, поэтому создаём
+  # его на хосте и отдаём www-data контейнера (uid 82 в php:*-fpm-alpine).
+  CONTAINER_UID=\$(sudo docker run --rm php:8.3-fpm-alpine id -u www-data 2>/dev/null || echo 82)
+  sudo mkdir -p ${APP_DIR}/var/logs
+  sudo chown -R \"\${CONTAINER_UID}:\${CONTAINER_UID}\" ${APP_DIR}/var
+  sudo chmod -R 750 ${APP_DIR}/var
   sudo docker compose down
   sudo docker compose up -d --build
   sleep 3
