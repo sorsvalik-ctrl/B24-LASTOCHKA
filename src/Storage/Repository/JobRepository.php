@@ -533,6 +533,31 @@ final class JobRepository
     }
 
     /**
+     * Ручной перевод задачи в DLQ из панели администратора. В отличие от
+     * kill(), не требует lease активного воркера, но сбрасывает lease,
+     * чтобы «старый» воркер не записал результат после этого.
+     */
+    public function executeManualKill(int $id, string $reason): bool
+    {
+        $now = Clock::now();
+
+        return $this->db->execute(
+            'UPDATE jobs SET status = :status, finished_at = :finished_at, updated_at = :updated_at,
+                 locked_by = NULL, locked_at = NULL, locked_until = NULL,
+                 heartbeat_at = NULL, lease_token = NULL, last_error = :error
+             WHERE id = :id AND status <> :done',
+            [
+                'status' => 'dead',
+                'finished_at' => $now,
+                'updated_at' => $now,
+                'error' => mb_substr($reason, 0, 4000),
+                'id' => $id,
+                'done' => 'done',
+            ]
+        )->rowCount() > 0;
+    }
+
+    /**
      * @return array<string, mixed>|null
      */
     public function find(int $id): ?array

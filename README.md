@@ -49,7 +49,9 @@
   владельцы полей.
 - Миграции SQLite/MySQL, журнал синхронизации, healthcheck.
 - Мок API «Ласточки» и end-to-end проверка по HTTP.
-- 238 автотестов (unit + integration).
+- Панель администратора `/admin/`: очередь, ошибки, блокировки, успешные
+  операции, карта ID; действия (retry, DLQ, release) с аудитом.
+- 252 автотеста (unit + integration).
 - Документация: архитектура, контракт данных, требования к API «Ласточки»,
   настройка Битрикс24, runbook, тест-план, оценка.
 
@@ -102,6 +104,8 @@ php -S 127.0.0.1:8099 tools/mock-lastochka.php
 | `php bin/console.php sync:entity b24 shipment 201` | синхронизировать одну сущность |
 | `php bin/console.php map:list` | соответствие ID |
 | `php bin/console.php log:list` | журнал синхронизации |
+| `php bin/console.php metrics:snapshot` | записать снимок метрик (для графиков) |
+| `php bin/console.php admin:hash` | получить хеш пароля для `ADMIN_USERS` |
 | `php bin/console.php help` | справка |
 
 ## Структура
@@ -112,7 +116,7 @@ lastochka-b24-integration/
 ├── config/               config.php, mapping.php
 ├── docs/                 архитектура, контракты, runbook
 ├── migrations/           SQLite и MySQL
-├── public/               HTTP-точка входа (webhook + health)
+├── public/               HTTP-точка входа (webhook, health, /admin/)
 ├── src/
 │   ├── Bitrix24/         REST-клиент, вебхуки, события
 │   ├── Lastochka/        клиент API, подпись, мок
@@ -120,6 +124,7 @@ lastochka-b24-integration/
 │   ├── Queue/            воркер
 │   ├── Storage/          PDO, миграции, репозитории
 │   ├── Http/             контроллеры
+│   ├── Admin/            панель /admin/: авторизация, запросы, действия
 │   └── Support/          конфиг, лог, HTTP, утилиты
 ├── tests/                65 тестов
 ├── tools/                мок «Ласточки» и e2e
@@ -140,8 +145,11 @@ lastochka-b24-integration/
 9. [Анкета маппинга полей](docs/08-mapping-questionnaire.md)
 10. [Сделки как основная сущность](docs/09-deal-centric.md)
 11. [Что ещё не известно](docs/10-open-questions.md)
-12. [Шаблон OpenAPI для «Ласточки»](docs/lastochka-api-template.yaml)
+12. [API модуля интеграции](docs/11-module-api.md)
+13. [OpenAPI модуля](docs/openapi-module.yaml)
+14. [Шаблон OpenAPI для «Ласточки»](docs/lastochka-api-template.yaml)
 13. [Полная документация по реализации](docs/11-implementation-reference.md)
+14. [Панель администратора](docs/14-admin-panel.md)
 
 ## Ключевые решения
 

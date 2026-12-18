@@ -149,6 +149,32 @@ try {
             out($app->monitor()->snapshot());
             break;
 
+        case 'metrics:snapshot':
+            // Снимок пишется отдельным cron-вызовом: история нужна для
+            // будущих графиков, а не для текущей панели.
+            $snapshot = $app->monitor()->snapshot();
+            $id = $app->metricsSnapshots()->record($snapshot);
+            out(['snapshot_id' => $id, 'captured_at' => $snapshot['time']]);
+            break;
+
+        case 'admin:hash':
+            $password = (string) ($options['password'] ?? $positional[0] ?? '');
+
+            if ($password === '') {
+                // Пароль не принимаем аргументом, если он не задан: это
+                // попадёт в историю shell. Лучше через переменную окружения.
+                $password = (string) getenv('ADMIN_PASSWORD');
+            }
+
+            if ($password === '') {
+                throw new RuntimeException(
+                    'Укажите пароль: ADMIN_PASSWORD=... php bin/console.php admin:hash, или admin:hash --password=...'
+                );
+            }
+
+            out(['hash' => password_hash($password, PASSWORD_BCRYPT)]);
+            break;
+
         case 'events:cleanup':
             out(['purged' => $app->events()->purgeProcessed((int) ($options['days'] ?? 30))]);
             break;
@@ -228,6 +254,8 @@ try {
                 . "  queue:recover-events                 создать задачи для событий без задач\n"
                 . "  queue:purge [--days=N]               удалить завершённые задачи\n"
                 . "  monitor                              метрики очереди и синхронизации\n"
+                . "  metrics:snapshot                     записать снимок метрик (для графиков)\n"
+                . "  admin:hash                           получить хеш пароля для ADMIN_USERS\n"
                 . "  events:cleanup [--days=N]            удалить только обработанные события\n"
                 . "  conflicts:list                       журнал конфликтов полей\n"
                 . "  reconcile [--limit=N]                диагностика расхождений ID\n"

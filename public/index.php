@@ -14,6 +14,25 @@ $path = (string) (parse_url((string) ($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_P
 $path = rtrim($path, '/') ?: '/';
 
 try {
+    if ($path === '/admin' || str_starts_with($path, '/admin/')) {
+        // Панель и её статика. При пустом ADMIN_USERS отдаёт 404.
+        if (preg_match('#^/admin/assets/([a-z0-9\-]+\.css)$#', $path, $m) === 1) {
+            $css = __DIR__ . '/admin/assets/' . $m[1];
+
+            if (is_file($css)) {
+                header('Content-Type: text/css; charset=utf-8');
+                header('Cache-Control: public, max-age=3600');
+                readfile($css);
+
+                return;
+            }
+        }
+
+        $app->adminController()->handle();
+
+        return;
+    }
+
     if ($method === 'POST' && $path === '/webhook/b24') {
         $app->b24WebhookController()->handle();
         return;

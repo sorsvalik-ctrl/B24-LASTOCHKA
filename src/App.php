@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Firmova\LastochkaB24;
 
+use Firmova\LastochkaB24\Admin\AdminActions;
+use Firmova\LastochkaB24\Admin\AdminAuth;
+use Firmova\LastochkaB24\Admin\AdminQueries;
+use Firmova\LastochkaB24\Admin\AdminUser;
 use Firmova\LastochkaB24\Bitrix24\EntityGateway;
 use Firmova\LastochkaB24\Bitrix24\EventNormalizer as B24EventNormalizer;
 use Firmova\LastochkaB24\Bitrix24\RestClient;
@@ -20,11 +24,13 @@ use Firmova\LastochkaB24\Lastochka\WebhookVerifier as LastochkaWebhookVerifier;
 use Firmova\LastochkaB24\Queue\Worker;
 use Firmova\LastochkaB24\Storage\Database;
 use Firmova\LastochkaB24\Storage\Migrator;
+use Firmova\LastochkaB24\Storage\Repository\AdminAuditRepository;
 use Firmova\LastochkaB24\Storage\Repository\CursorRepository;
 use Firmova\LastochkaB24\Storage\Repository\EventRepository;
 use Firmova\LastochkaB24\Storage\Repository\IdempotencyRepository;
 use Firmova\LastochkaB24\Storage\Repository\JobRepository;
 use Firmova\LastochkaB24\Storage\Repository\MapRepository;
+use Firmova\LastochkaB24\Storage\Repository\MetricsSnapshotRepository;
 use Firmova\LastochkaB24\Storage\Repository\SyncLogRepository;
 use Firmova\LastochkaB24\Support\Config;
 use Firmova\LastochkaB24\Support\HttpClient;
@@ -374,6 +380,47 @@ final class App
             $this->syncLog(),
             $this->config(),
             $this->logger()
+        );
+    }
+
+    public function adminAudit(): AdminAuditRepository
+    {
+        return new AdminAuditRepository($this->db());
+    }
+
+    public function metricsSnapshots(): MetricsSnapshotRepository
+    {
+        return new MetricsSnapshotRepository($this->db());
+    }
+
+    public function adminQueries(): AdminQueries
+    {
+        return new AdminQueries($this->db());
+    }
+
+    public function adminActions(): AdminActions
+    {
+        return new AdminActions($this->jobs(), $this->locks(), $this->adminAudit());
+    }
+
+    public function adminAuth(): AdminAuth
+    {
+        return AdminAuth::fromConfig($this->config(), $this->logger());
+    }
+
+    public function adminController(): \Firmova\LastochkaB24\Admin\AdminController
+    {
+        return new \Firmova\LastochkaB24\Admin\AdminController(
+            $this->adminAuth(),
+            $this->adminQueries(),
+            $this->adminActions(),
+            $this->monitor(),
+            $this->syncLog(),
+            $this->adminAudit(),
+            $this->metricsSnapshots(),
+            $this->conflictLog(),
+            $this->logger(),
+            $this->config()
         );
     }
 }

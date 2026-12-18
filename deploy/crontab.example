@@ -1,6 +1,8 @@
 # Права runtime: umask 027, чтобы cron-логи создавались не шире 0640.
 * * * * *   www-data umask 027; cd /opt/lastochka-b24 && php bin/cron.php >> var/logs/cron.log 2>&1
 */5 * * * * www-data umask 027; cd /opt/lastochka-b24 && php bin/console.php sync:pull all >> var/logs/pull.log 2>&1
+# Снимок метрик для графиков (история копится заранее)
+*/15 * * * * www-data umask 027; cd /opt/lastochka-b24 && php bin/console.php metrics:snapshot >> var/logs/metrics.log 2>&1
 0 3 * * *   www-data umask 027; cd /opt/lastochka-b24 && php bin/console.php queue:purge --days=14 >> var/logs/purge.log 2>&1
 */10 * * * * www-data umask 027; cd /opt/lastochka-b24 && php bin/console.php queue:recover-events >> var/logs/recover.log 2>&1
 15 3 * * *  www-data umask 027; cd /opt/lastochka-b24 && php bin/console.php events:cleanup --days=30 >> var/logs/events-cleanup.log 2>&1

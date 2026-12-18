@@ -63,6 +63,18 @@ return [
         'timeout' => Env::int('ALERT_TIMEOUT', 10),
     ],
 
+    'admin' => [
+        // Панель /admin/. Пусто — панель полностью закрыта (безопасный дефолт).
+        // Формат: login:password_или_hash:role, через запятую.
+        //   role = admin | integration
+        // Хеш — password_hash(); он же валидная htpasswd-запись для nginx.
+        'users' => Env::get('ADMIN_USERS', ''),
+        // Ключ подписи cookie. Пусто — выводится из ADMIN_USERS, тогда
+        // смена пароля или добавление пользователя завершит все сессии.
+        'secret' => Env::get('ADMIN_SECRET', ''),
+        'session_seconds' => Env::int('ADMIN_SESSION_SECONDS', 43200),
+    ],
+
     'b24' => [
         // Полный URL входящего вебхука:
         // https://<portal>.bitrix24.ru/rest/<user_id>/<token>/
