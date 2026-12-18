@@ -8,8 +8,10 @@ services:
 
   nginx:
     image: nginx:1.27-alpine
+    # Порт публикуется на loopback: host-nginx на сервере слушает 127.0.0.1:8081
+    # и проксирует в контейнер (см. deploy/README.md, § 7 и nginx-lastochka.tw1.su.conf).
     ports:
-      - "8080:80"
+      - "8081:80"
     volumes:
       - ./:/app:ro
       - ./docker/nginx.conf:/etc/nginx/conf.d/default.conf:ro
