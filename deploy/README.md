@@ -105,6 +105,42 @@ sudo runuser -u www-data -- php bin/console.php lastochka:ping
 
 ## 7. nginx и HTTPS
 
+Есть два варианта.
+
+### Вариант А: приложение в Docker (используется на lastochka.tw1.su)
+
+Контейнерный nginx слушает `127.0.0.1:8081`, host-nginx — только reverse
+proxy. Конфиг: `deploy/nginx-lastochka.tw1.su.conf`.
+
+- `/webhook/` и `/health` → `proxy_pass http://127.0.0.1:8081`;
+- `/admin/` → тоже в контейнер, но с `auth_basic` (второй слой защиты);
+- `/api/doc/` → статика с хоста;
+- `/` → тоже в контейнер;
+- `location ~ \.php$` на хосте не нужен.
+
+Документация публикуется отдельно, потому что лежит вне контейнера:
+
+```bash
+rsync -av public/api/doc/ <user>@<server>:/tmp/api-doc/
+ssh <user>@<server> '
+  sudo mkdir -p /opt/lastochka-b24/public/api/doc &&
+  sudo cp /tmp/api-doc/index.html /tmp/api-doc/openapi.yaml \
+    /opt/lastochka-b24/public/api/doc/ &&
+  sudo chown -R root:root /opt/lastochka-b24/public/api/doc &&
+  sudo find /opt/lastochka-b24/public/api/doc -type d -exec chmod 755 {} \; &&
+  sudo find /opt/lastochka-b24/public/api/doc -type f -exec chmod 644 {} \;
+'
+```
+
+Проверка:
+
+```bash
+curl -I https://<домен>/api/doc/
+curl -I https://<домен>/api/doc/openapi.yaml
+```
+
+### Вариант Б: PHP-FPM на хосте
+
 Конфиг: `deploy/nginx.conf.example`.
 
 Корень сайта — `/opt/lastochka-b24/public`. Внутренние каталоги (`src`,

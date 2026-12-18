@@ -1,0 +1,356 @@
+openapi: 3.1.0
+info:
+  title: API модуля интеграции Битрикс24 ⇄ «Ласточка»
+  version: 0.1.0
+  description: |
+    Event-driven API модуля. Основной канал — POST /webhook/lastochka.
+    Публичного CRUD API для создания сущностей нет.
+servers:
+  - url: https://lastochka.tw1.su
+    description: Production
+
+paths:
+  /webhook/lastochka:
+    post:
+      summary: Событие из «Ласточки»
+      description: |
+        Принимает событие с полным объектом или только с id.
+        Подпись: HMAC-SHA256(secret, timestamp + "." + raw_body), hex.
+        Окно валидности timestamp — 300 секунд.
+      parameters:
+        - $ref: '#/components/parameters/LastochkaTimestamp'
+        - $ref: '#/components/parameters/LastochkaSignature'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LastochkaEvent'
+            examples:
+              shipment:
+                value:
+                  id: evt_123
+                  event: shipment.updated
+                  resource: shipment
+                  action: update
+                  data:
+                    id: LO-SHP-1
+                    shipment_id: SH-201
+                    number: 201/12
+                    client_id: LO-COU-1
+                    client_external_id: '101'
+                    batch_number: '0012'
+                    carrier_id: TK-7
+                    route: Минск → Москва
+                    weight_kg: 1250.5
+                    amount: 3200.5
+                    currency: BYN
+                    status: В Пути
+                    related_shipment_id: null
+                  timestamp: '2026-12-11T10:00:00Z'
+      responses:
+        '200':
+          description: Принято, пропущено или дубликат
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookAccepted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /webhook/b24:
+    post:
+      summary: Событие из Битрикс24 (исходящий вебхук)
+      description: |
+        Служебный эндпоинт. Проверяет auth.application_token.
+        Не предназначен для внешних потребителей.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              additionalProperties: true
+              properties:
+                event:
+                  type: string
+                  example: ONCRMDEALUPDATE
+                data:
+                  type: object
+                  additionalProperties: true
+                auth:
+                  type: object
+                  properties:
+                    application_token:
+                      type: string
+                ts:
+                  type: string
+          application/json:
+            schema:
+              $ref: '#/components/schemas/B24Event'
+      responses:
+        '200':
+          description: Принято или пропущено
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookAccepted'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /health:
+    get:
+      summary: Состояние сервиса
+      parameters:
+        - name: token
+          in: query
+          schema:
+            type: string
+        - name: X-Health-Token
+          in: header
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          description: База данных недоступна
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /:
+    get:
+      summary: Информация о сервисе
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name: { type: string, example: lastochka-b24 }
+                  status: { type: string, example: ok }
+                  endpoints:
+                    type: object
+                    additionalProperties:
+                      type: string
+
+components:
+  parameters:
+    LastochkaTimestamp:
+      name: X-Lastochka-Timestamp
+      in: header
+      required: true
+      schema:
+        type: string
+        example: '1765456800'
+      description: Unix-время в секундах.
+    LastochkaSignature:
+      name: X-Lastochka-Signature
+      in: header
+      required: true
+      schema:
+        type: string
+      description: HMAC-SHA256(secret, timestamp + "." + raw_body) в hex.
+
+  responses:
+    BadRequest:
+      description: Некорректный запрос
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: Неверная подпись или токен
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    InternalError:
+      description: Внутренняя ошибка
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+  schemas:
+    LastochkaEvent:
+      type: object
+      required: [resource, data]
+      properties:
+        id:
+          type: string
+          description: ID события, если есть.
+        event:
+          type: string
+          example: shipment.updated
+        resource:
+          type: string
+          enum: [shipment, shipments, order, orders, counterparty, counterparties, company, companies, contact, contacts]
+        action:
+          type: string
+          enum: [add, created, update, updated, delete, deleted]
+        data:
+          oneOf:
+            - $ref: '#/components/schemas/Shipment'
+            - $ref: '#/components/schemas/Company'
+            - $ref: '#/components/schemas/Contact'
+        timestamp:
+          type: string
+          format: date-time
+
+    Shipment:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string, description: ID отправки в «Ласточке» }
+        external_id: { type: string, description: ID сделки в Битрикс24 }
+        shipment_id: { type: string }
+        number: { type: string }
+        client_id: { type: string }
+        client_external_id: { type: string }
+        batch_number:
+          type: string
+          description: Строка, ведущие нули сохраняются.
+        carrier_id: { type: string }
+        route: { type: string }
+        weight_kg: { type: number, format: float }
+        amount: { type: number, format: float }
+        currency: { type: string, example: BYN }
+        status:
+          type: string
+          description: Новый, В Пути, Завершен.
+        related_shipment_id:
+          type: [string, 'null']
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        deleted: { type: boolean }
+
+    Company:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string }
+        external_id: { type: string }
+        name: { type: string }
+        status: { type: string }
+        inn:
+          type: string
+          description: Только цифры. Хранить строкой.
+        kpp:
+          type: string
+          description: Только цифры. Хранить строкой.
+        contract: { type: string }
+        address: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        deleted: { type: boolean }
+
+    Contact:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string }
+        external_id: { type: string }
+        last_name: { type: string }
+        first_name: { type: string }
+        middle_name: { type: string }
+        position: { type: string }
+        phone:
+          type: string
+          example: '+375291234567'
+          description: Формат +375 или +7.
+        email: { type: string }
+        company_id: { type: string }
+        company_external_id: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        deleted: { type: boolean }
+
+    B24Event:
+      type: object
+      properties:
+        event: { type: string, example: ONCRMDEALUPDATE }
+        data:
+          type: object
+          additionalProperties: true
+        auth:
+          type: object
+          properties:
+            application_token: { type: string }
+            domain: { type: string }
+        ts: { type: string }
+
+    WebhookAccepted:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [accepted, ignored, duplicate]
+        entity_type:
+          type: string
+          enum: [shipment, counterparty, contact, payment]
+        entity_id: { type: string }
+        action: { type: string }
+        mode:
+          type: string
+          enum: [payload, id]
+        reason: { type: string }
+
+    Error:
+      type: object
+      properties:
+        status:
+          type: string
+          example: forbidden
+        reason:
+          type: string
+        message:
+          type: string
+
+    HealthResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        time: { type: string, format: date-time }
+        app:
+          type: object
+          additionalProperties: true
+        database:
+          type: object
+          properties:
+            ok: { type: boolean }
+            driver: { type: string }
+            error: { type: [string, 'null'] }
+        queue:
+          type: object
+          additionalProperties: { type: integer }
+        events:
+          type: object
+          additionalProperties: { type: integer }
+        maps:
+          type: object
+          additionalProperties: { type: integer }
+        cursors:
+          type: object
+          additionalProperties: { type: string }
+        last_sync:
+          type: array
+          items:
+            type: object
+            additionalProperties: true

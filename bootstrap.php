@@ -20,7 +20,16 @@ try {
     RuntimePermissions::ensureDirectory($varDir);
     RuntimePermissions::ensureDirectory($varDir . '/logs');
 } catch (\Throwable $e) {
-    fwrite(STDERR, "Не удалось подготовить runtime-каталоги: {$e->getMessage()}\n");
+    $message = "Не удалось подготовить runtime-каталоги: {$e->getMessage()}";
+
+    // STDERR определён только в CLI. В FPM/Apache пишем в error_log,
+    // иначе вместо понятной ошибки получаем fatal про неопределённую константу.
+    if (PHP_SAPI === 'cli') {
+        fwrite(STDERR, $message . PHP_EOL);
+    } else {
+        error_log($message);
+    }
+
     exit(1);
 }
 

@@ -1,0 +1,454 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API модуля интеграции — Битрикс24 ⇄ Ласточка</title>
+<meta name="description" content="Документация API модуля интеграции Битрикс24 и «Ласточки»: вебхуки, поля, типы, подпись, ответы.">
+<style>
+  :root{
+    --bg:#f6f7f9;
+    --panel:#ffffff;
+    --ink:#1c2430;
+    --muted:#5d6b7a;
+    --line:#e3e8ee;
+    --brand:#0b6b57;
+    --brand-2:#0e8a70;
+    --code-bg:#111827;
+    --code-ink:#e5e7eb;
+    --warn:#8a5a00;
+    --warn-bg:#fff7e6;
+    --bad:#b42318;
+    --bad-bg:#fef3f2;
+    --ok:#067647;
+    --ok-bg:#ecfdf3;
+    --radius:14px;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono",monospace;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0;
+    background:var(--bg);
+    color:var(--ink);
+    font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,"Noto Sans",sans-serif;
+  }
+  a{color:var(--brand);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .topbar{
+    position:sticky;top:0;z-index:20;
+    background:rgba(255,255,255,.92);
+    backdrop-filter:saturate(180%) blur(10px);
+    border-bottom:1px solid var(--line);
+  }
+  .topbar-inner{
+    max-width:1280px;margin:0 auto;padding:14px 24px;
+    display:flex;align-items:center;gap:16px;justify-content:space-between;
+  }
+  .brand{display:flex;align-items:center;gap:12px;min-width:0}
+  .logo{
+    width:38px;height:38px;border-radius:11px;flex:0 0 auto;
+    background:linear-gradient(135deg,var(--brand),var(--brand-2));
+    display:grid;place-items:center;color:#fff;font-weight:800;font-size:15px;
+  }
+  .brand h1{font-size:16px;margin:0;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .brand p{margin:2px 0 0;font-size:12px;color:var(--muted)}
+  .top-actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .pill{
+    display:inline-flex;align-items:center;gap:8px;
+    border:1px solid var(--line);background:#fff;border-radius:999px;
+    padding:7px 12px;font-size:13px;color:var(--muted);
+  }
+  .pill code{font-family:var(--mono);font-size:12px;color:var(--ink)}
+  .layout{max-width:1280px;margin:0 auto;display:grid;grid-template-columns:270px minmax(0,1fr);gap:32px;padding:28px 24px 80px}
+  .sidebar{position:sticky;top:84px;align-self:start;max-height:calc(100vh - 110px);overflow:auto;padding-right:8px}
+  .sidebar h2{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:0 0 10px 10px}
+  .nav{display:flex;flex-direction:column;gap:2px}
+  .nav a{
+    padding:8px 10px;border-radius:9px;color:var(--ink);font-size:14px;
+    border-left:3px solid transparent;
+  }
+  .nav a:hover{background:#eef2f5;text-decoration:none}
+  .nav a.active{background:#e8f3ef;border-left-color:var(--brand);color:var(--brand);font-weight:600}
+  main{min-width:0}
+  section{
+    background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+    padding:26px 28px;margin:0 0 22px;scroll-margin-top:90px;
+  }
+  section h2{margin:0 0 8px;font-size:24px;line-height:1.25;letter-spacing:-.01em}
+  section h3{margin:26px 0 8px;font-size:18px}
+  section h4{margin:20px 0 6px;font-size:15px}
+  .lead{color:var(--muted);margin:0 0 18px;font-size:15px}
+  .meta{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 0}
+  .badge{display:inline-flex;align-items:center;gap:6px;border-radius:8px;padding:4px 9px;font-size:12px;font-weight:700;letter-spacing:.02em}
+  .get{background:#e8f1ff;color:#1849a9}
+  .post{background:#e9f8ef;color:#067647}
+  .tag{background:#f2f4f7;color:#475467}
+  table{width:100%;border-collapse:collapse;margin:14px 0;font-size:14px}
+  th,td{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px solid var(--line)}
+  th{background:#f8fafc;color:#344054;font-size:12px;text-transform:uppercase;letter-spacing:.06em}
+  td code,th code{white-space:nowrap}
+  code{font-family:var(--mono);font-size:.9em;background:#f2f4f7;border:1px solid #e4e7ec;border-radius:5px;padding:1px 5px}
+  pre code{background:none;border:0;padding:0;font-size:13px;white-space:pre}
+  .code{position:relative;margin:14px 0}
+  .code pre{
+    margin:0;background:var(--code-bg);color:var(--code-ink);
+    border-radius:12px;padding:18px 18px;overflow:auto;line-height:1.55;
+  }
+  .code .copy{
+    position:absolute;top:8px;right:8px;
+    border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.08);
+    color:#fff;border-radius:7px;padding:4px 8px;font-size:11px;cursor:pointer;
+    opacity:.8;
+  }
+  .code .copy:hover{opacity:1;background:rgba(255,255,255,.16)}
+  .note,.warn,.ok,.bad{
+    border-radius:10px;padding:12px 14px;margin:14px 0;font-size:14px;border:1px solid transparent;
+  }
+  .note{background:#f8fafc;border-color:var(--line);color:#344054}
+  .warn{background:var(--warn-bg);border-color:#fedf89;color:var(--warn)}
+  .ok{background:var(--ok-bg);border-color:#abefc6;color:var(--ok)}
+  .bad{background:var(--bad-bg);border-color:#fecdca;color:var(--bad)}
+  .grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+  .card{border:1px solid var(--line);border-radius:12px;padding:16px;background:#fcfdfe}
+  .card h4{margin:0 0 6px;font-size:14px}
+  .card p{margin:0;color:var(--muted);font-size:13px}
+  .kbd{font-family:var(--mono);font-size:12px;border:1px solid #d0d5dd;border-bottom-width:2px;border-radius:6px;padding:1px 5px;background:#fff}
+  .footer{color:var(--muted);font-size:12px;text-align:center;padding:20px 0 0}
+  @media (max-width:960px){
+    .layout{grid-template-columns:1fr;gap:16px;padding:18px 14px 60px}
+    .sidebar{position:static;max-height:none;border-bottom:1px solid var(--line);padding-bottom:12px}
+    .nav{flex-direction:row;flex-wrap:wrap}
+    .nav a{border-left:0;border-bottom:3px solid transparent}
+    .nav a.active{border-left:0;border-bottom-color:var(--brand)}
+    section{padding:20px 18px}
+    .grid2{grid-template-columns:1fr}
+    .topbar-inner{padding:12px 14px}
+    .brand h1{white-space:normal}
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="logo">B24</div>
+      <div>
+        <h1>API модуля интеграции Битрикс24 ⇄ «Ласточка»</h1>
+        <p>Вебхуки, поля, типы, подпись и ответы · v0.1</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span class="pill">Base URL: <code>https://lastochka.tw1.su</code></span>
+      <a class="pill" href="/api/doc/openapi.yaml">OpenAPI</a>
+    </div>
+  </div>
+</header>
+
+<div class="layout">
+  <aside class="sidebar">
+    <h2>Содержание</h2>
+    <nav class="nav" id="nav">
+      <a href="#overview">Обзор</a>
+      <a href="#auth">Аутентификация</a>
+      <a href="#shipment">Отправка</a>
+      <a href="#company">Компания</a>
+      <a href="#contact">Контакт</a>
+      <a href="#actions">Действия</a>
+      <a href="#responses">Ответы</a>
+      <a href="#health">Healthcheck</a>
+      <a href="#errors">Ошибки</a>
+      <a href="#openapi">OpenAPI</a>
+    </nav>
+  </aside>
+
+  <main>
+    <section id="overview">
+      <h2>Обзор</h2>
+      <p class="lead">Модуль принимает события от Битрикс24 и «Ласточки», ставит их в очередь и синхронизирует данные. Публичного CRUD API для создания отправок нет.</p>
+
+      <table>
+        <thead><tr><th>Метод</th><th>Путь</th><th>Назначение</th></tr></thead>
+        <tbody>
+          <tr><td><span class="badge post">POST</span></td><td><code>/webhook/lastochka</code></td><td>события из «Ласточки»</td></tr>
+          <tr><td><span class="badge post">POST</span></td><td><code>/webhook/b24</code></td><td>события из Битрикс24</td></tr>
+          <tr><td><span class="badge get">GET</span></td><td><code>/health</code></td><td>состояние очереди и синхронизации</td></tr>
+          <tr><td><span class="badge get">GET</span></td><td><code>/</code></td><td>информация о сервисе</td></tr>
+        </tbody>
+      </table>
+
+      <div class="note">
+        <b>Важно:</b> ответ <code>200</code> означает «принято и поставлено в очередь», а не «уже записано в Битрикс24». Обработка асинхронная.
+      </div>
+    </section>
+
+    <section id="auth">
+      <h2>Аутентификация</h2>
+      <p class="lead">Входящие события «Ласточки» подписываются HMAC-SHA256.</p>
+
+      <h3>Заголовки</h3>
+      <table>
+        <thead><tr><th>Заголовок</th><th>Обяз.</th><th>Описание</th></tr></thead>
+        <tbody>
+          <tr><td><code>Content-Type</code></td><td>да</td><td><code>application/json</code></td></tr>
+          <tr><td><code>X-Lastochka-Timestamp</code></td><td>да</td><td>Unix-время в секундах</td></tr>
+          <tr><td><code>X-Lastochka-Signature</code></td><td>да</td><td>HMAC-SHA256 в hex</td></tr>
+        </tbody>
+      </table>
+
+      <h3>Формула подписи</h3>
+      <div class="code"><button class="copy" type="button">Копировать</button><pre><code>signature = HMAC-SHA256(secret, timestamp + "." + raw_body)</code></pre></div>
+      <p>Окно валидности <code>timestamp</code> — 300 секунд. Подпись считается по телу запроса байт-в-байт.</p>
+
+      <h3>Пример</h3>
+      <div class="code"><button class="copy" type="button">Копировать</button><pre><code>SECRET="ваш-секрет"
+TS=$(date +%s)
+BODY='{"id":"evt_123","event":"shipment.updated","resource":"shipment","action":"update","data":{"id":"LO-SHP-1"},"timestamp":"2026-12-11T10:00:00Z"}'
+SIG=$(printf '%s.%s' "$TS" "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -hex | sed 's/^.* //')
+
+curl -i -X POST "https://lastochka.tw1.su/webhook/lastochka" \
+  -H "Content-Type: application/json" \
+  -H "X-Lastochka-Timestamp: $TS" \
+  -H "X-Lastochka-Signature: $SIG" \
+  --data "$BODY"</code></pre></div>
+    </section>
+
+    <section id="shipment">
+      <h2>Отправка</h2>
+      <p class="lead">Основная сущность. Полный объект передаётся в <code>data</code> (также поддерживаются <code>payload</code>, <code>object</code>, <code>record</code>, <code>item</code>).</p>
+
+      <div class="code"><button class="copy" type="button">Копировать</button><pre><code>{
+  "id": "evt_123",
+  "event": "shipment.updated",
+  "resource": "shipment",
+  "action": "update",
+  "data": {
+    "id": "LO-SHP-1",
+    "shipment_id": "SH-201",
+    "number": "201/12",
+    "client_id": "LO-COU-1",
+    "client_external_id": "101",
+    "batch_number": "0012",
+    "carrier_id": "TK-7",
+    "route": "Минск → Москва",
+    "weight_kg": 1250.5,
+    "amount": 3200.5,
+    "currency": "BYN",
+    "status": "В Пути",
+    "related_shipment_id": null
+  },
+  "timestamp": "2026-12-11T10:00:00Z"
+}</code></pre></div>
+
+      <table>
+        <thead><tr><th>Поле</th><th>Тип</th><th>Обяз.</th><th>Описание</th></tr></thead>
+        <tbody>
+          <tr><td><code>id</code></td><td>string</td><td>да</td><td>ID отправки в «Ласточке»</td></tr>
+          <tr><td><code>shipment_id</code></td><td>string</td><td>нет</td><td>Бизнес-ID отправки</td></tr>
+          <tr><td><code>number</code></td><td>string</td><td>нет</td><td>№ отправки</td></tr>
+          <tr><td><code>client_id</code></td><td>string</td><td>нет</td><td>ID клиента в «Ласточке»</td></tr>
+          <tr><td><code>client_external_id</code></td><td>string</td><td>нет</td><td>ID клиента (компании) в Битрикс24</td></tr>
+          <tr><td><code>batch_number</code></td><td>string</td><td>нет</td><td>№ партии. Ведущие нули сохраняются</td></tr>
+          <tr><td><code>carrier_id</code></td><td>string</td><td>нет</td><td>ID ТК</td></tr>
+          <tr><td><code>route</code></td><td>string</td><td>нет</td><td>Маршрут</td></tr>
+          <tr><td><code>weight_kg</code></td><td>number</td><td>нет</td><td>Вес, кг</td></tr>
+          <tr><td><code>amount</code></td><td>number</td><td>нет</td><td>Сумма</td></tr>
+          <tr><td><code>currency</code></td><td>string</td><td>нет</td><td>ISO 4217, например <code>BYN</code></td></tr>
+          <tr><td><code>status</code></td><td>string</td><td>нет</td><td><code>Новый</code>, <code>В Пути</code>, <code>Завершен</code></td></tr>
+          <tr><td><code>related_shipment_id</code></td><td>string / null</td><td>нет</td><td>Связанная отправка (возврат)</td></tr>
+          <tr><td><code>external_id</code></td><td>string</td><td>нет</td><td>ID сделки в Битрикс24</td></tr>
+          <tr><td><code>created_at</code></td><td>string</td><td>нет</td><td>ISO 8601</td></tr>
+          <tr><td><code>updated_at</code></td><td>string</td><td>нет</td><td>ISO 8601</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="company">
+      <h2>Компания</h2>
+      <p class="lead">Клиент в Битрикс24 — компания. Передаётся в <code>data</code> события с <code>resource: counterparty</code> или <code>company</code>.</p>
+
+      <div class="code"><button class="copy" type="button">Копировать</button><pre><code>{
+  "id": "LO-COU-1",
+  "external_id": "101",
+  "name": "ООО «Ромашка»",
+  "status": "active",
+  "inn": "7701234567",
+  "kpp": "770101001",
+  "contract": "Д-2026/15",
+  "address": "г. Минск, ул. Тестовая, д. 1",
+  "created_at": "2026-12-01T10:00:00+03:00",
+  "updated_at": "2026-12-01T10:00:00+03:00"
+}</code></pre></div>
+
+      <table>
+        <thead><tr><th>Поле</th><th>Тип</th><th>Обяз.</th><th>Описание</th></tr></thead>
+        <tbody>
+          <tr><td><code>id</code></td><td>string</td><td>да</td><td>ID компании в «Ласточке»</td></tr>
+          <tr><td><code>external_id</code></td><td>string</td><td>нет</td><td>ID компании в Битрикс24</td></tr>
+          <tr><td><code>name</code></td><td>string</td><td>да</td><td>Название</td></tr>
+          <tr><td><code>status</code></td><td>string</td><td>нет</td><td>Статус клиента</td></tr>
+          <tr><td><code>inn</code></td><td>string</td><td>нет</td><td>ИНН, только цифры</td></tr>
+          <tr><td><code>kpp</code></td><td>string</td><td>нет</td><td>КПП, только цифры</td></tr>
+          <tr><td><code>contract</code></td><td>string</td><td>нет</td><td>Договор</td></tr>
+          <tr><td><code>address</code></td><td>string</td><td>нет</td><td>Адрес</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="contact">
+      <h2>Контакт</h2>
+      <p class="lead">Контакт клиента. Передаётся в <code>data</code> события с <code>resource: contact</code>.</p>
+
+      <div class="code"><button class="copy" type="button">Копировать</button><pre><code>{
+  "id": "LO-CON-1",
+  "external_id": "301",
+  "last_name": "Иванов",
+  "first_name": "Иван",
+  "middle_name": "Иванович",
+  "position": "Логист",
+  "phone": "+375291234567",
+  "email": "ivanov@example.by",
+  "company_id": "LO-COU-1",
+  "company_external_id": "101"
+}</code></pre></div>
+
+      <table>
+        <thead><tr><th>Поле</th><th>Тип</th><th>Обяз.</th><th>Описание</th></tr></thead>
+        <tbody>
+          <tr><td><code>id</code></td><td>string</td><td>да</td><td>ID контакта в «Ласточке»</td></tr>
+          <tr><td><code>external_id</code></td><td>string</td><td>нет</td><td>ID контакта в Битрикс24</td></tr>
+          <tr><td><code>last_name</code></td><td>string</td><td>нет</td><td>Фамилия</td></tr>
+          <tr><td><code>first_name</code></td><td>string</td><td>нет</td><td>Имя</td></tr>
+          <tr><td><code>middle_name</code></td><td>string</td><td>нет</td><td>Отчество</td></tr>
+          <tr><td><code>position</code></td><td>string</td><td>нет</td><td>Должность</td></tr>
+          <tr><td><code>phone</code></td><td>string</td><td>нет</td><td><code>+375...</code> или <code>+7...</code></td></tr>
+          <tr><td><code>email</code></td><td>string</td><td>нет</td><td>Email</td></tr>
+          <tr><td><code>company_id</code></td><td>string</td><td>нет</td><td>ID компании в «Ласточке»</td></tr>
+          <tr><td><code>company_external_id</code></td><td>string</td><td>нет</td><td>ID компании в Битрикс24</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="actions">
+      <h2>Действия</h2>
+      <table>
+        <thead><tr><th><code>action</code></th><th>Поведение</th></tr></thead>
+        <tbody>
+          <tr><td><code>add</code> / <code>created</code></td><td>создать; если запись уже есть — обновить</td></tr>
+          <tr><td><code>update</code> / <code>updated</code></td><td>обновить только существующую; если не найдена — <code>update_target_not_found</code></td></tr>
+          <tr><td><code>delete</code> / <code>deleted</code></td><td>пока <code>delete_not_supported</code></td></tr>
+          <tr><td>не передан</td><td>upsert: обновить или создать</td></tr>
+        </tbody>
+      </table>
+      <div class="note">Если в событии передан только <code>id</code>, модуль попробует получить полный объект через API «Ласточки» (fallback). Если передан полный объект — <code>GET</code> не выполняется.</div>
+    </section>
+
+    <section id="responses">
+      <h2>Ответы</h2>
+
+      <h3>200 — принято</h3>
+      <div class="code"><button class="copy" type="button">Копировать</button><pre><code>{
+  "status": "accepted",
+  "entity_type": "shipment",
+  "entity_id": "LO-SHP-1",
+  "action": "update",
+  "mode": "payload"
+}</code></pre></div>
+
+      <h3>200 — обмен отключён</h3>
+      <div class="code"><button class="copy" type="button">Копировать</button><pre><code>{
+  "status": "ignored",
+  "entity_type": "shipment",
+  "entity_id": "LO-SHP-1",
+  "action": "update",
+  "mode": "payload"
+}</code></pre></div>
+
+      <h3>200 — дубликат</h3>
+      <div class="code"><button class="copy" type="button">Копировать</button><pre><code>{"status": "duplicate"}</code></pre></div>
+
+      <h3>400 — невалидный JSON</h3>
+      <div class="code"><button class="copy" type="button">Копировать</button><pre><code>{"status": "bad_request", "reason": "invalid_json"}</code></pre></div>
+
+      <h3>403 — неверная подпись</h3>
+      <div class="code"><button class="copy" type="button">Копировать</button><pre><code>{"status": "forbidden", "reason": "Неверная или просроченная подпись события «Ласточки»"}</code></pre></div>
+    </section>
+
+    <section id="health">
+      <h2>Healthcheck</h2>
+      <p class="lead">Проверка состояния сервиса и очереди.</p>
+      <div class="code"><button class="copy" type="button">Копировать</button><pre><code>curl -s "https://lastochka.tw1.su/health?token=HEALTH_TOKEN"</code></pre></div>
+
+      <div class="code"><button class="copy" type="button">Копировать</button><pre><code>{
+  "status": "ok",
+  "time": "2026-12-11T10:00:00Z",
+  "app": {"name": "lastochka-b24", "env": "production"},
+  "database": {"ok": true, "driver": "sqlite", "error": null},
+  "queue": {"pending": 0, "running": 0, "done": 120, "dead": 0},
+  "events": {"new": 0, "queued": 0, "processed": 120, "skipped": 3, "failed": 0},
+  "maps": {"counterparty": 10, "contact": 15, "shipment": 40},
+  "cursors": {"b24:shipment": "2026-12-11T10:00:00+03:00"},
+  "last_sync": []
+}</code></pre></div>
+      <p>Если задан <code>HEALTH_TOKEN</code>, токен передаётся в query <code>?token=...</code> или заголовком <code>X-Health-Token</code>.</p>
+    </section>
+
+    <section id="errors">
+      <h2>Ошибки</h2>
+      <table>
+        <thead><tr><th>Код</th><th>Когда</th><th>Что делать</th></tr></thead>
+        <tbody>
+          <tr><td><code>400</code></td><td>невалидный JSON</td><td>исправить тело запроса</td></tr>
+          <tr><td><code>403</code></td><td>неверная/просроченная подпись</td><td>проверить секрет и timestamp</td></tr>
+          <tr><td><code>404</code></td><td>неизвестный путь</td><td>проверить URL</td></tr>
+          <tr><td><code>500</code></td><td>внутренняя ошибка</td><td>повторить позже; проверить <code>/health</code></td></tr>
+        </tbody>
+      </table>
+      <div class="warn">При <code>5xx</code> и таймаутах «Ласточка» может повторить запрос. Модуль защищён от дублей по ключу события и карте ID.</div>
+    </section>
+
+    <section id="openapi">
+      <h2>OpenAPI</h2>
+      <p class="lead">Машиночитаемая спецификация для Swagger/Postman.</p>
+      <p><a href="/api/doc/openapi.yaml">Скачать openapi.yaml</a></p>
+      <div class="note">Поля и типы в документе — минимальный согласованный набор. После получения финальной JSON-структуры «Ласточки» спецификация будет уточнена.</div>
+      <p class="footer">Модуль интеграции Битрикс24 ⇄ «Ласточка» · <span id="year"></span></p>
+    </section>
+  </main>
+</div>
+
+<script>
+(function () {
+  document.querySelectorAll('.copy').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var pre = btn.parentElement.querySelector('pre');
+      if (!pre) return;
+      var text = pre.innerText;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () {
+          var old = btn.textContent;
+          btn.textContent = 'Скопировано';
+          setTimeout(function () { btn.textContent = old; }, 1200);
+        });
+      }
+    });
+  });
+
+  var links = Array.prototype.slice.call(document.querySelectorAll('#nav a'));
+  var sections = links.map(function (a) { return document.querySelector(a.getAttribute('href')); }).filter(Boolean);
+  if ('IntersectionObserver' in window) {
+    var observer = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (!entry.isIntersecting) return;
+        links.forEach(function (a) { a.classList.toggle('active', a.getAttribute('href') === '#' + entry.target.id); });
+      });
+    }, { rootMargin: '-20% 0px -70% 0px', threshold: 0 });
+    sections.forEach(function (s) { observer.observe(s); });
+  }
+  var year = document.getElementById('year');
+  if (year) year.textContent = new Date().getFullYear();
+})();
+</script>
+</body>
+</html>
