@@ -77,7 +77,11 @@ ADMIN_USERS_VALUE="${ADMIN_LOGIN}:${ADMIN_HASH}:admin,${INTEGRATION_LOGIN}:${INT
 # Файл с новыми значениями создаём локально и копируем — так значения
 # не проходят через argv ssh.
 TMPL="$(mktemp)"
-printf 'ADMIN_USERS=%s\nADMIN_SECRET=%s\n' "$ADMIN_USERS_VALUE" "$SECRET" > "$TMPL"
+# Значения оборачиваем в одинарные кавычки: bcrypt-хеш содержит "$2y$12$"
+# и без кавычек docker compose подставил бы $12 как пустую переменную,
+# ломая хеш. В Python снимаем кавычки при записи файла.
+printf "ADMIN_USERS='%s'\n" "$ADMIN_USERS_VALUE" > "$TMPL"
+printf "ADMIN_SECRET='%s'\n" "$SECRET" >> "$TMPL"
 scp -q "$TMPL" "${HOST}:/tmp/lastochka-admin-values"
 rm -f "$TMPL"
 
@@ -87,7 +91,9 @@ path = '/opt/lastochka-b24/.env'
 values = {}
 for line in open('/tmp/lastochka-admin-values', encoding='utf-8'):
     key, _, val = line.rstrip('\n').partition('=')
-    values[key] = val
+    # Снимаем обрамляющие кавычки — в .env они не нужны, а из-за них
+    # Compose не подставляет \$2y\$... как переменную.
+    values[key] = val.strip().strip(chr(39)).strip(chr(34))
 
 lines = open(path, encoding='utf-8').read().splitlines()
 seen = set()
